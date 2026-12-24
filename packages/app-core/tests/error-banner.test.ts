@@ -850,6 +850,7 @@ describe('ErrorBanner layout, ownership, and offline recovery', () => {
           mocks.authenticate.mockResolvedValue({ api: {} })
           mocks.reconcile.mockResolvedValue({
             devices: [{ deviceId: 'host-1', name: 'Mac', platform: 'darwin', identityKey: 'k', membershipId: 'm', online: true, trusted: true }],
+            memberDeviceIds: ['host-1'],
             missingTrustedDeviceIds: [],
           })
           const store = makeStore({
@@ -868,6 +869,7 @@ describe('ErrorBanner layout, ownership, and offline recovery', () => {
           mocks.authenticate.mockResolvedValue({ api: {} })
           mocks.reconcile.mockResolvedValue({
             devices: [{ deviceId: 'host-1', name: 'Mac', platform: 'darwin', identityKey: 'k', membershipId: 'm', online: true, trusted: true }],
+            memberDeviceIds: ['host-1'],
             missingTrustedDeviceIds: [],
           })
           const store = makeStore({
@@ -886,6 +888,7 @@ describe('ErrorBanner layout, ownership, and offline recovery', () => {
           mocks.authenticate.mockResolvedValue({ api: {} })
           mocks.reconcile.mockResolvedValue({
             devices: [{ deviceId: 'host-1', name: 'Mac', platform: 'darwin', identityKey: 'k', membershipId: 'm', online: false, trusted: true }],
+            memberDeviceIds: ['host-1'],
             missingTrustedDeviceIds: [],
           })
           const store = makeStore({
@@ -904,6 +907,7 @@ describe('ErrorBanner layout, ownership, and offline recovery', () => {
           mocks.authenticate.mockResolvedValue({ api: {} })
           mocks.reconcile.mockResolvedValue({
             devices: [{ deviceId: 'host-1', name: 'Mac', platform: 'darwin', identityKey: 'k', membershipId: 'm', online: true, trusted: true }],
+            memberDeviceIds: ['host-1'],
             missingTrustedDeviceIds: [],
           })
           const store = makeStore({

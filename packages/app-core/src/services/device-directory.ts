@@ -11,6 +11,8 @@ export interface DeviceDirectoryApi {
 
 export interface ReconciledDevices {
   devices: RemoteDevice[]
+  /** Every Host in the authoritative membership list, even if its descriptor cannot be resolved. */
+  memberDeviceIds: string[]
   /** Locally pinned hosts the Server no longer authorizes for this account. */
   missingTrustedDeviceIds: string[]
   /** Hosts the account can see that are not yet pinned on this phone. */
@@ -125,6 +127,7 @@ export async function reconcileTrustedDevices(
   })
   return {
     devices,
+    memberDeviceIds: [...byId.keys()],
     missingTrustedDeviceIds,
     unpinnedDeviceIds,
     keyMismatchDeviceIds,

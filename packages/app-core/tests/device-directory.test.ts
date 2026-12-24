@@ -94,6 +94,7 @@ describe('trusted device reconciliation', () => {
             getPresence: vi.fn(async () => ({ deviceId: 'host-1', online: true, lastSeenAt: 1234 })),
           }
           const result = await reconcileTrustedDevices(api, trusted)
+          expect(result.memberDeviceIds).toEqual(['host-1'])
           expect(result.missingTrustedDeviceIds).toEqual(['revoked-host'])
           expect(result.devices).toEqual([
             expect.objectContaining({
@@ -148,6 +149,7 @@ describe('trusted device reconciliation', () => {
           }
           const result = await reconcileTrustedDevices(api, trusted)
           expect(result.devices).toEqual([])
+          expect(result.memberDeviceIds).toEqual(['host-1'])
           expect(result.missingTrustedDeviceIds).toEqual([])
           expect(result.keyMismatchDeviceIds).toEqual(['host-1'])
           expect(result.lookupFailedDeviceIds).toEqual([])

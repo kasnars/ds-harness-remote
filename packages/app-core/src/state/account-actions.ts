@@ -448,6 +448,37 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
             if (!current()) return
             await clearCodexPermissionPresets(deviceId)
           }
+          if (!current()) return
+          // Use the membership list, not the resolved/online directory. A
+          // missing descriptor does not mean a Host has been removed, and a
+          // stale shortcut may outlive its trust pin (e.g. after an upgrade).
+          const members = new Set(result.memberDeviceIds)
+          const keepShortcut = (item: WorkspaceShortcut) => members.has(item.deviceId)
+          const favorites = get().favoriteWorkspaces
+          const nextFavorites = favorites.filter(keepShortcut)
+          if (nextFavorites.length !== favorites.length) {
+            await saveFavoriteWorkspaces(nextFavorites)
+            if (!current()) return
+            set(state => ({ favoriteWorkspaces: state.favoriteWorkspaces.filter(keepShortcut) }))
+          }
+          const recent = get().recentWorkspaces
+          const nextRecent = recent.filter(keepShortcut)
+          if (nextRecent.length !== recent.length) {
+            await saveRecentWorkspaces(nextRecent)
+            if (!current()) return
+            set(state => ({ recentWorkspaces: state.recentWorkspaces.filter(keepShortcut) }))
+          }
+          const { lastConnectedDeviceId } = get()
+          if (lastConnectedDeviceId !== undefined && !members.has(lastConnectedDeviceId)) {
+            await clearLastConnectedDeviceId()
+            if (!current()) return
+            set(state => ({ lastConnectedDeviceId: state.lastConnectedDeviceId === lastConnectedDeviceId
+              ? undefined : state.lastConnectedDeviceId }))
+          }
+          const { pendingAutoConnectDeviceId } = get()
+          if (pendingAutoConnectDeviceId !== undefined && !members.has(pendingAutoConnectDeviceId)) {
+            set({ pendingAutoConnectDeviceId: undefined })
+          }
         })
         if (!current()) return
         pruneHiddenOfflineHosts(hostListScope(config), new Set(result.devices.map(device => device.deviceId)))
