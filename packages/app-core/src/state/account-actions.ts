@@ -68,23 +68,21 @@ import { clearDownloads } from '../services/download-cache'
 import { clearBrowseMemory, hostListScope, pruneHiddenOfflineHosts } from '../services/browse-memory'
 import { useAttentionStore } from './attention-store'
 import { initialData } from './store-state'
+import { AccountEffects } from './account-effects'
 
 type AccountActions = Pick<AppState,
   'bootstrap' | 'requireReauth' | 'consumePendingAutoConnect' | 'configureServer' | 'selectServer' | 'startOAuth' | 'startGithubOAuth' | 'startGoogleOAuth' | 'startQQOAuth' | 'completeOAuth' | 'listQrProviders' | 'listLoginProviders' | 'startQrLogin' | 'pollQrLogin' | 'completeQrLogin' | 'refreshDevices' | 'trustDevice' | 'renameDevice' | 'forgetDevice' | 'resetLocalData' | 'signOut'>
 
-export function createAccountActions({ set, get }: StoreAccess): AccountActions {
+export function createAccountActions({ set, get }: StoreAccess, effects = new AccountEffects()): AccountActions {
   let accountGeneration = 0
   let directoryRequest: AbortController | undefined
   let accountChanges = 0
   let lastDirectoryError: string | undefined
-  let effects: Promise<unknown> = Promise.resolve()
 
   // Credential refresh and directory cleanup can write SecureStore. Account
   // changes wait for already-started writes before publishing a new account.
   function exclusive<T>(operation: () => Promise<T>): Promise<T> {
-    const next = effects.then(operation)
-    effects = next.catch(() => undefined)
-    return next
+    return effects.run(operation)
   }
 
   function captureAccount(): () => boolean {
@@ -98,12 +96,14 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
     directoryRequest?.abort()
     directoryRequest = undefined
     ++accountChanges
+    effects.beginChange()
     set({ refreshing: false, pendingAutoConnectDeviceId: undefined })
     let result: T
     try {
       result = await exclusive(operation)
     } finally {
       --accountChanges
+      effects.endChange()
     }
     if (refresh && (result === true || result === undefined) && accountChanges === 0 && generation === accountGeneration) {
       await get().refreshDevices()
@@ -439,46 +439,58 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
           preferredId: get().lastConnectedDeviceId, signal: refresh.signal,
         })
         if (!current()) return
-        await exclusive(async () => {
+        const cleanupError = await exclusive(async () => {
           // Sequential read/modify/write avoids losing removals from the same
           // trusted-host list, and no new account can publish during cleanup.
+          if (!current()) return
+          effects.reconcileMembers(result.memberDeviceIds)
           for (const deviceId of result.missingTrustedDeviceIds) {
-            if (!current()) return
+            if (!sameAccount()) return
             await forgetHost(deviceId)
-            if (!current()) return
+            if (get().lastConnectedDeviceId === deviceId) set({ lastConnectedDeviceId: undefined })
+            if (!sameAccount()) return
             await clearCodexPermissionPresets(deviceId)
           }
-          if (!current()) return
+          if (!sameAccount()) return
           // Use the membership list, not the resolved/online directory. A
           // missing descriptor does not mean a Host has been removed, and a
           // stale shortcut may outlive its trust pin (e.g. after an upgrade).
           const members = new Set(result.memberDeviceIds)
           const keepShortcut = (item: WorkspaceShortcut) => members.has(item.deviceId)
+          // Once started, complete local reconciliation if only a newer directory
+          // request supersedes this refresh. Account changes still stop further writes.
+          let cleanupError: unknown
           const favorites = get().favoriteWorkspaces
           const nextFavorites = favorites.filter(keepShortcut)
           if (nextFavorites.length !== favorites.length) {
-            await saveFavoriteWorkspaces(nextFavorites)
-            if (!current()) return
-            set(state => ({ favoriteWorkspaces: state.favoriteWorkspaces.filter(keepShortcut) }))
+            try {
+              await saveFavoriteWorkspaces(nextFavorites)
+              set({ favoriteWorkspaces: nextFavorites })
+            } catch (error) { cleanupError = error }
+            if (!sameAccount()) return
           }
           const recent = get().recentWorkspaces
           const nextRecent = recent.filter(keepShortcut)
           if (nextRecent.length !== recent.length) {
-            await saveRecentWorkspaces(nextRecent)
-            if (!current()) return
-            set(state => ({ recentWorkspaces: state.recentWorkspaces.filter(keepShortcut) }))
+            try {
+              await saveRecentWorkspaces(nextRecent)
+              set({ recentWorkspaces: nextRecent })
+            } catch (error) { cleanupError ??= error }
+            if (!sameAccount()) return
           }
           const { lastConnectedDeviceId } = get()
           if (lastConnectedDeviceId !== undefined && !members.has(lastConnectedDeviceId)) {
-            await clearLastConnectedDeviceId()
-            if (!current()) return
-            set(state => ({ lastConnectedDeviceId: state.lastConnectedDeviceId === lastConnectedDeviceId
-              ? undefined : state.lastConnectedDeviceId }))
+            try {
+              await clearLastConnectedDeviceId()
+              set({ lastConnectedDeviceId: undefined })
+            } catch (error) { cleanupError ??= error }
+            if (!sameAccount()) return
           }
           const { pendingAutoConnectDeviceId } = get()
           if (pendingAutoConnectDeviceId !== undefined && !members.has(pendingAutoConnectDeviceId)) {
             set({ pendingAutoConnectDeviceId: undefined })
           }
+          return cleanupError
         })
         if (!current()) return
         pruneHiddenOfflineHosts(hostListScope(config), new Set(result.devices.map(device => device.deviceId)))
@@ -489,7 +501,9 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
           ? zhCN.devices.identityChangedError
           : allLookupsFailed
             ? friendlyError(result.lookupError ?? new Error(zhCN.devices.loadFailed))
-            : undefined
+            : cleanupError !== undefined
+              ? friendlyError(cleanupError)
+              : undefined
         const previousDirectoryError = lastDirectoryError
         lastDirectoryError = directoryError
         set(state => {
@@ -572,20 +586,22 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
         const updateShortcut = (item: WorkspaceShortcut) => item.deviceId === deviceId
           ? { ...item, deviceName: renamed.name }
           : item
-        const favoriteWorkspaces = get().favoriteWorkspaces.map(updateShortcut)
-        const recentWorkspaces = get().recentWorkspaces.map(updateShortcut)
-        set(state => ({
-          devices: state.devices.map(device => device.deviceId === deviceId ? { ...device, name: renamed.name } : device),
-          selectedDevice: state.selectedDevice?.deviceId === deviceId
-            ? { ...state.selectedDevice, name: renamed.name }
-            : state.selectedDevice,
-          favoriteWorkspaces,
-          recentWorkspaces,
-        }))
         await exclusive(async () => {
           if (!current()) return
+          const favoriteWorkspaces = get().favoriteWorkspaces.map(updateShortcut)
           await saveFavoriteWorkspaces(favoriteWorkspaces)
-          if (current()) await saveRecentWorkspaces(recentWorkspaces)
+          set({ favoriteWorkspaces })
+          if (!current()) return
+          const recentWorkspaces = get().recentWorkspaces.map(updateShortcut)
+          await saveRecentWorkspaces(recentWorkspaces)
+          set({ recentWorkspaces })
+          if (!current()) return
+          set(state => ({
+            devices: state.devices.map(device => device.deviceId === deviceId ? { ...device, name: renamed.name } : device),
+            selectedDevice: state.selectedDevice?.deviceId === deviceId
+              ? { ...state.selectedDevice, name: renamed.name }
+              : state.selectedDevice,
+          }))
         })
         if (!current()) return false
         set({ busyAction: undefined })
@@ -605,25 +621,26 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
       try {
         const { api } = await serverSession.authenticate(config.baseUrl, identity)
         await api.removeAccountDevice(deviceId)
+        effects.forgetMember(deviceId)
         if (get().selectedDevice?.deviceId === deviceId) await get().disconnect()
         await forgetHost(deviceId)
+        if (get().lastConnectedDeviceId === deviceId) set({ lastConnectedDeviceId: undefined })
         useAttentionStore.getState().evictHost(deviceId)
         await clearCodexPermissionPresets(deviceId)
-        const clearedLast = get().lastConnectedDeviceId === deviceId
-        if (clearedLast) await clearLastConnectedDeviceId()
         const favoriteWorkspaces = get().favoriteWorkspaces.filter(item => item.deviceId !== deviceId)
         if (favoriteWorkspaces.length !== get().favoriteWorkspaces.length) {
           await saveFavoriteWorkspaces(favoriteWorkspaces)
+          set({ favoriteWorkspaces })
         }
         const recentWorkspaces = get().recentWorkspaces.filter(item => item.deviceId !== deviceId)
         if (recentWorkspaces.length !== get().recentWorkspaces.length) {
           await saveRecentWorkspaces(recentWorkspaces)
+          set({ recentWorkspaces })
         }
         set(state => ({
           devices: state.devices.filter(device => device.deviceId !== deviceId),
           favoriteWorkspaces,
           recentWorkspaces,
-          lastConnectedDeviceId: clearedLast ? undefined : state.lastConnectedDeviceId,
           pendingAutoConnectDeviceId: state.pendingAutoConnectDeviceId === deviceId
             ? undefined
             : state.pendingAutoConnectDeviceId,
