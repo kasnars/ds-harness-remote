@@ -66,22 +66,41 @@ export function createWorkspaceActions({ set, get, connection, getConnectionGene
     await effects.run(async () => {
       if (!current()) return
       const favorites = get().favoriteWorkspaces
+      const recent = get().recentWorkspaces
       const nextFavorites = favorites.filter(item => !matchesTarget(item))
-      if (nextFavorites.length !== favorites.length) {
+      const nextRecent = recent.filter(item => !matchesTarget(item))
+      const favoriteChanged = nextFavorites.length !== favorites.length
+      const recentChanged = nextRecent.length !== recent.length
+      // The remote deletion already succeeded. Remove the shortcuts from
+      // memory even if persistence fails, and keep a local retry marker.
+      if (favoriteChanged) effects.markShortcutCleanup('favorites')
+      if (recentChanged) effects.markShortcutCleanup('recent')
+      if (favoriteChanged || recentChanged) set({
+        ...(favoriteChanged ? { favoriteWorkspaces: nextFavorites } : {}),
+        ...(recentChanged ? { recentWorkspaces: nextRecent } : {}),
+      })
+      let cleanupError: string | undefined
+      if (effects.needsShortcutCleanup('favorites')) {
         try {
           await saveFavoriteWorkspaces(nextFavorites)
-          set({ favoriteWorkspaces: nextFavorites })
-        } catch { /* shortcut persistence is best-effort for workspace deletion */ }
+          effects.completeShortcutCleanup('favorites')
+        } catch (error) {
+          cleanupError = friendlyError(error)
+          effects.markShortcutCleanup('favorites', cleanupError)
+        }
       }
       if (!current()) return
-      const recent = get().recentWorkspaces
-      const nextRecent = recent.filter(item => !matchesTarget(item))
-      if (nextRecent.length !== recent.length) {
+      if (effects.needsShortcutCleanup('recent')) {
         try {
           await saveRecentWorkspaces(nextRecent)
-          set({ recentWorkspaces: nextRecent })
-        } catch { /* shortcut persistence is best-effort for workspace deletion */ }
+          effects.completeShortcutCleanup('recent')
+        } catch (error) {
+          const message = friendlyError(error)
+          cleanupError ??= message
+          effects.markShortcutCleanup('recent', message)
+        }
       }
+      if (current() && cleanupError !== undefined) set({ error: cleanupError })
     })
   }
 

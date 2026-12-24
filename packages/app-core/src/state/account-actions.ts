@@ -161,6 +161,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
           loadHapticsEnabled(),
         ])
         const language = applyLanguagePreference(languagePreference)
+        effects.clearShortcutCleanup()
         set({
           config,
           identity,
@@ -443,6 +444,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
           // Sequential read/modify/write avoids losing removals from the same
           // trusted-host list, and no new account can publish during cleanup.
           if (!current()) return
+          const previousShortcutError = effects.shortcutCleanupError
           effects.reconcileMembers(result.memberDeviceIds)
           for (const deviceId of result.missingTrustedDeviceIds) {
             if (!sameAccount()) return
@@ -462,18 +464,20 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
           let cleanupError: unknown
           const favorites = get().favoriteWorkspaces
           const nextFavorites = favorites.filter(keepShortcut)
-          if (nextFavorites.length !== favorites.length) {
+          if (nextFavorites.length !== favorites.length || effects.needsShortcutCleanup('favorites')) {
             try {
               await saveFavoriteWorkspaces(nextFavorites)
+              effects.completeShortcutCleanup('favorites')
               set({ favoriteWorkspaces: nextFavorites })
             } catch (error) { cleanupError = error }
             if (!sameAccount()) return
           }
           const recent = get().recentWorkspaces
           const nextRecent = recent.filter(keepShortcut)
-          if (nextRecent.length !== recent.length) {
+          if (nextRecent.length !== recent.length || effects.needsShortcutCleanup('recent')) {
             try {
               await saveRecentWorkspaces(nextRecent)
+              effects.completeShortcutCleanup('recent')
               set({ recentWorkspaces: nextRecent })
             } catch (error) { cleanupError ??= error }
             if (!sameAccount()) return
@@ -489,6 +493,10 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
           const { pendingAutoConnectDeviceId } = get()
           if (pendingAutoConnectDeviceId !== undefined && !members.has(pendingAutoConnectDeviceId)) {
             set({ pendingAutoConnectDeviceId: undefined })
+          }
+          if (previousShortcutError !== undefined && !effects.needsShortcutCleanup('favorites')
+            && !effects.needsShortcutCleanup('recent')) {
+            set(state => state.error === previousShortcutError ? { error: undefined } : {})
           }
           return cleanupError
         })
@@ -621,6 +629,11 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
       try {
         const { api } = await serverSession.authenticate(config.baseUrl, identity)
         await api.removeAccountDevice(deviceId)
+        // A directory snapshot started before this successful removal cannot
+        // re-authorize the Host or republish its old trust pin.
+        directoryRequest?.abort()
+        directoryRequest = undefined
+        set({ refreshing: false })
         effects.forgetMember(deviceId)
         if (get().selectedDevice?.deviceId === deviceId) await get().disconnect()
         await forgetHost(deviceId)
@@ -659,6 +672,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
       await clearDownloads().catch(() => {})
       await clearBrowseMemory()
       await serverSession.clearCredentials(clearLocalData)
+      effects.clearShortcutCleanup()
       const identity = await loadOrCreateIdentity()
       const language = applyLanguagePreference('system')
       set({
@@ -700,6 +714,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
         }
       }
       await serverSession.clearCredentials(clearLocalData)
+      effects.clearShortcutCleanup()
       await saveLanguagePreference(languagePreference)
       await saveThemePreference(themePreference)
       await saveHighContrast(highContrastPreference)
