@@ -34,7 +34,7 @@ vi.mock('../src/services/server-session', () => ({ serverSession: {
   clearCredentials: (clear: () => Promise<void>) => clear(),
 } }))
 vi.mock('../src/services/login', () => ({
-  loginFlow: { createContext: async (baseUrl: string) => ({ baseUrl }), signInWith: mocks.signInWith },
+  loginFlow: { createContext: async (baseUrl: string) => ({ baseUrl, publicApi: { oauthProviders: async () => [] } }), signInWith: mocks.signInWith },
   passwordLoginChannel: { busyAction: 'login' },
 }))
 vi.mock('../src/services/download-cache', () => ({ clearDownloads: vi.fn() }))
@@ -583,7 +583,7 @@ it('publishes removal and keeps the new refresh even when local trust cleanup fa
   })
   removalRelease.resolve()
   await pinFailed.promise
-  expect(await forgetting).toBe(false)
+  expect(await forgetting).toBe(true)
   expect(store.get().devices.map(item => item.deviceId)).toEqual(['retained'])
   expect(store.get().favoriteWorkspaces).toEqual([shortcut('retained')])
   expect(store.get().recentWorkspaces).toEqual([shortcut('retained')])
@@ -630,4 +630,141 @@ it('does not cancel a refresh queued behind a removal that has not entered the a
   expect(store.get().favoriteWorkspaces.map(item => item.workspaceId)).toEqual(['workspace-retained', newWorkspace.workspaceId])
   expect(await loadFavoriteWorkspaces()).toEqual(store.get().favoriteWorkspaces)
   expect(await loadRecentWorkspaces()).toEqual([shortcut('retained')])
+})
+
+it('records the actual failed rename shortcut retry and clears it after recovery', async () => {
+  await runScenarios([false, true].map(ordinaryWrite => ({ name: ordinaryWrite ? 'ordinary write recovery' : 'directory recovery', run: async () => {
+    const { store } = await prepareTwoShortcutFailures()
+    mocks.renameAccountDevice.mockResolvedValue({ name: 'Renamed Host' })
+    mocks.beforeWrite.mockImplementation(async (key: string) => {
+      if (key.includes('recent-workspaces')) throw new Error('rename recent storage failure')
+    })
+    expect(await store.get().renameDevice('retained', 'Renamed Host')).toBe(false)
+    expect(store.get().error).toContain('rename recent storage failure')
+    expect(store.effects.needsShortcutCleanup('favorites')).toBe(false)
+    expect(store.effects.needsShortcutCleanup('recent')).toBe(true)
+    mocks.beforeWrite.mockReset()
+    if (ordinaryWrite) await store.runtime.rememberRecentWorkspace(newSession)
+    else await store.get().refreshDevices()
+    expect(store.effects.needsShortcutCleanup('recent')).toBe(false)
+    expect(store.get().error).toBeUndefined()
+    expect(await loadRecentWorkspaces()).toEqual(store.get().recentWorkspaces)
+  }})), prepare)
+})
+
+it('completes the already committed Host removal before a queued non-changing account operation', async () => {
+  await runScenarios(['providers','failed-login'].map(kind => ({ name: kind, run: async () => {
+    await seed('A', ['removed', 'retained'], 'removed')
+    mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+    const store = createStore()
+    await store.get().bootstrap()
+    const entered = deferred(), release = deferred()
+    mocks.removeAccountDevice.mockImplementationOnce(async () => { entered.resolve(); await release.promise })
+    const forgetting = store.get().forgetDevice('removed')
+    await entered.promise
+    mocks.signInWith.mockRejectedValueOnce(new Error('login failed'))
+    const next = kind === 'providers' ? store.get().listQrProviders(url) : store.get().configureServer(url, 'B', 'test-password')
+    release.resolve()
+    expect(await forgetting).toBe(true)
+    await next
+    expect(store.get().busyAction).toBeUndefined()
+    expect(store.get().account).toBe('A')
+    expect(store.get().devices.map(item => item.deviceId)).toEqual(['retained'])
+    expect((await loadTrustedHosts()).map(item => item.deviceId)).toEqual(['retained'])
+    await expectShortcuts(store, ['retained'])
+    // Read-only account queries must not forget an explicit revocation.
+    await store.get().listQrProviders(url)
+    expect(store.effects.allowsHost('removed')).toBe(false)
+    expect(mocks.removeAccountDevice).toHaveBeenCalledTimes(1)
+  }})), prepare)
+})
+
+it('clears its own busy state without sending a stale removal if account change begins during authentication', async () => {
+  await seed('A', ['removed', 'retained'], 'removed')
+  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  const store = createStore()
+  await store.get().bootstrap()
+  const entered = deferred(), release = deferred()
+  const authenticated = await mocks.authenticate()
+  mocks.authenticate.mockImplementationOnce(async () => {
+    entered.resolve()
+    await release.promise
+    return authenticated
+  })
+  const forgetting = store.get().forgetDevice('removed')
+  await entered.promise
+  const next = store.get().listQrProviders(url)
+  release.resolve()
+  expect(await forgetting).toBe(false)
+  await next
+  expect(mocks.removeAccountDevice).not.toHaveBeenCalled()
+  expect(store.get().busyAction).toBeUndefined()
+  await expectShortcuts(store, ['removed', 'retained'], 'removed')
+})
+
+it('returns success for confirmed removal despite local storage failure, without replaying the remote mutation', async () => {
+  await seed('A', ['removed', 'retained'], 'removed')
+  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  const store = createStore()
+  await store.get().bootstrap()
+  mocks.removeAccountDevice.mockImplementationOnce(async () => {
+    mocks.listDevices.mockResolvedValue([host('retained')])
+  })
+  mocks.beforeWrite.mockImplementation(async (key: string) => {
+    if (key.includes('favorite-workspaces')) throw new Error('local cleanup unavailable')
+  })
+  expect(await store.get().forgetDevice('removed')).toBe(true)
+  expect(store.get().devices.map(item => item.deviceId)).toEqual(['retained'])
+  expect(store.get().busyAction).toBeUndefined()
+  expect(store.get().error).toContain('local cleanup unavailable')
+  expect(store.get().favoriteWorkspaces).toEqual([shortcut('retained')])
+  mocks.beforeWrite.mockReset()
+  await store.get().refreshDevices()
+  await expectShortcuts(store, ['retained'])
+  expect(store.get().error).toBeUndefined()
+  expect(mocks.removeAccountDevice).toHaveBeenCalledTimes(1)
+})
+
+it('finishes committed removal before a real account switch without leaking old shortcuts', async () => {
+  await seed('A', ['removed', 'retained'], 'removed')
+  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  const store = createStore()
+  await store.get().bootstrap()
+  const entered = deferred(), release = deferred()
+  mocks.removeAccountDevice.mockImplementationOnce(async () => { entered.resolve(); await release.promise })
+  const forgetting = store.get().forgetDevice('removed')
+  await entered.promise
+  mocks.signInWith.mockResolvedValue({ account: 'B', loginMethod: 'password' })
+  mocks.listDevices.mockResolvedValue([])
+  const signingIn = store.get().configureServer(url, 'B', 'test-password')
+  release.resolve()
+  expect(await forgetting).toBe(true)
+  expect(await signingIn).toBe(true)
+  expect(store.get().account).toBe('B')
+  expect(store.get().busyAction).toBeUndefined()
+  expect(store.get().devices).toEqual([])
+  expect(await loadTrustedHosts()).toEqual([])
+  await expectShortcuts(store, [])
+  expect(mocks.removeAccountDevice).toHaveBeenCalledTimes(1)
+})
+
+it('clears a stale rename busy state after a queued read-only account operation', async () => {
+  await seed('A', ['retained'], 'retained')
+  mocks.listDevices.mockResolvedValue([host('retained')])
+  const store = createStore()
+  await store.get().bootstrap()
+  const entered = deferred(), release = deferred()
+  mocks.renameAccountDevice.mockImplementationOnce(async () => {
+    entered.resolve()
+    await release.promise
+    return { name: 'Delayed Name' }
+  })
+  const renaming = store.get().renameDevice('retained', 'Delayed Name')
+  await entered.promise
+  await store.get().listQrProviders(url)
+  release.resolve()
+  expect(await renaming).toBe(false)
+  expect(store.get().busyAction).toBeUndefined()
+  expect(store.get().devices[0]?.name).toBe('Test Host')
+  await expectShortcuts(store, ['retained'], 'retained')
 })

@@ -79,6 +79,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
   let directoryLookup: AbortController | undefined
   let accountChanges = 0
   let lastDirectoryError: string | undefined
+  let renameSequence = 0
 
   // Credential refresh and directory cleanup can write SecureStore. Account
   // changes wait for already-started writes before publishing a new account.
@@ -101,7 +102,17 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
     set({ refreshing: false, pendingAutoConnectDeviceId: undefined })
     let result: T
     try {
-      result = await exclusive(operation)
+      result = await exclusive(async () => {
+        const { config, identity } = get()
+        try {
+          return await operation()
+        } finally {
+          const next = get()
+          if (config?.baseUrl !== next.config?.baseUrl || config?.account !== next.config?.account || identity !== next.identity) {
+            effects.resetMembership()
+          }
+        }
+      })
     } finally {
       --accountChanges
       effects.endChange()
@@ -580,49 +591,59 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
       const current = captureAccount()
       const trimmed = name.trim()
       if (accountChanges > 0 || config === undefined || identity === undefined || busyAction !== undefined || trimmed.length === 0) return false
-      set({ busyAction: `rename-device:${deviceId}`, error: undefined })
-      let authenticated
+      const sequence = ++renameSequence
+      const action = `rename-device:${deviceId}`
+      set({ busyAction: action, error: undefined })
       try {
-        authenticated = await exclusive(async () => current()
-          ? serverSession.authenticate(config.baseUrl, identity) : undefined)
-      } catch (error) {
-        if (!current()) return false
-        set({ busyAction: undefined, error: friendlyError(error) })
-        if (isSessionAuthError(error)) await get().requireReauth(friendlyError(error))
-        return false
-      }
-      if (!current() || authenticated === undefined) return false
-      try {
-        const { api } = authenticated
-        const renamed = await api.renameAccountDevice(deviceId, trimmed)
+        let authenticated
+        try {
+          authenticated = await exclusive(async () => current()
+            ? serverSession.authenticate(config.baseUrl, identity) : undefined)
+        } catch (error) {
+          if (!current()) return false
+          set({ error: friendlyError(error) })
+          if (isSessionAuthError(error)) await get().requireReauth(friendlyError(error))
+          return false
+        }
+        if (!current() || authenticated === undefined) return false
+        const renamed = await authenticated.api.renameAccountDevice(deviceId, trimmed)
         // Ignore an old account's response after sign-out or server switching.
         if (!current()) return false
         const updateShortcut = (item: WorkspaceShortcut) => item.deviceId === deviceId
           ? { ...item, deviceName: renamed.name }
           : item
-        await exclusive(async () => {
-          if (!current()) return
-          const favoriteWorkspaces = get().favoriteWorkspaces.map(updateShortcut)
-          await effects.writeShortcuts('favorites', favoriteWorkspaces, set)
-          if (!current()) return
-          const recentWorkspaces = get().recentWorkspaces.map(updateShortcut)
-          await effects.writeShortcuts('recent', recentWorkspaces, set)
-          if (!current()) return
+        const updated = await exclusive(async () => {
+          if (!current()) return false
+          for (const list of ['favorites', 'recent'] as const) {
+            if (!current()) return false
+            const shortcuts = list === 'favorites' ? get().favoriteWorkspaces : get().recentWorkspaces
+            try {
+              await effects.writeShortcuts(list, shortcuts.map(updateShortcut), set)
+            } catch (error) {
+              if (current()) {
+                const message = friendlyError(error)
+                if (effects.needsShortcutCleanup(list)) effects.reportShortcutCleanupError(message)
+                set({ error: message })
+              }
+              return false
+            }
+          }
+          if (!current()) return false
           set(state => ({
             devices: state.devices.map(device => device.deviceId === deviceId ? { ...device, name: renamed.name } : device),
             selectedDevice: state.selectedDevice?.deviceId === deviceId
               ? { ...state.selectedDevice, name: renamed.name }
               : state.selectedDevice,
           }))
+          return true
         })
-        if (!current()) return false
-        set({ busyAction: undefined })
-        return true
+        return current() && updated
       } catch (error) {
-        if (!current()) return false
-        set({ busyAction: undefined, error: friendlyError(error) })
+        if (current()) set({ error: friendlyError(error) })
         // The rejection can describe the target Host, even when this phone is still authorized.
         return false
+      } finally {
+        if (renameSequence === sequence && get().busyAction === action) set({ busyAction: undefined })
       }
     },
 
@@ -630,11 +651,19 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
       const { config, identity } = get()
       if (config === undefined || identity === undefined) return false
       const current = effects.capture()
-      set({ busyAction: `forget:${deviceId}`, error: undefined })
+      const sameAccount = () => get().config === config && get().identity === identity
+      const action = `forget:${deviceId}`
+      let committed = false
+      set({ busyAction: action, error: undefined })
       try {
         const { api } = await serverSession.authenticate(config.baseUrl, identity)
         if (!current()) return false
         await api.removeAccountDevice(deviceId)
+        committed = true
+        // The entire removal owns the account queue. A later change can
+        // invalidate unsent work, but cannot publish another account until
+        // the already confirmed remote mutation finishes its local cleanup.
+        if (!sameAccount()) return true
         // Invalidate only a refresh that acquired a pre-removal snapshot.
         // Any refresh still waiting to acquire the shared queue will read after removal.
         if (directoryRequest !== undefined && directoryRequest === directoryLookup) {
@@ -653,7 +682,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
         let localError: unknown
         let localErrorRetryableByDirectory = true
         const attemptLocal = async (operation: () => Promise<void>, directoryCanRetry = false) => {
-          if (!current()) return
+          if (!sameAccount()) return
           try { await operation() } catch (error) {
             localError ??= error
             localErrorRetryableByDirectory &&= directoryCanRetry
@@ -666,19 +695,23 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
           await forgetHost(deviceId)
           if (get().lastConnectedDeviceId === deviceId) set({ lastConnectedDeviceId: undefined })
         }, true)
-        if (current()) useAttentionStore.getState().evictHost(deviceId)
+        await attemptLocal(async () => { useAttentionStore.getState().evictHost(deviceId) })
         await attemptLocal(() => clearCodexPermissionPresets(deviceId))
         // Local trust/preset storage and shortcut storage are independent:
         // failure of one must not leave the other list looking authorized.
-        const cleanupError = await effects.pruneCommittedShortcuts({ get, set }, item => item.deviceId !== deviceId, current)
-        if (!current()) return false
+        await effects.pruneCommittedShortcuts({ get, set }, item => item.deviceId !== deviceId, sameAccount)
+        if (!sameAccount()) return true
         const localMessage = localError !== undefined ? friendlyError(localError) : undefined
         if (localMessage !== undefined && localErrorRetryableByDirectory) lastDirectoryError = localMessage
-        set({ busyAction: undefined, ...(localMessage !== undefined ? { error: localMessage } : {}) })
-        return localError === undefined && cleanupError === undefined
+        if (localMessage !== undefined) set({ error: localMessage })
+        // Return the remote outcome for the detail screen's navigation.
+        // Local cleanup failures are reported separately and are not a failed DELETE.
+        return true
       } catch (error) {
-        set({ busyAction: undefined, error: friendlyError(error) })
-        return false
+        if (sameAccount()) set({ error: friendlyError(error) })
+        return committed
+      } finally {
+        if (get().busyAction === action) set({ busyAction: undefined })
       }
     },
 

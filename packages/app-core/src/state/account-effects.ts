@@ -88,6 +88,11 @@ export class AccountEffects {
   beginChange(): void {
     ++this.generation
     ++this.changes
+  }
+
+  // Invalidation is immediate, but a queued read-only or failed account
+  // operation must not erase the membership knowledge of the current account.
+  resetMembership(): void {
     this.members = undefined
     this.forgotten.clear()
   }
