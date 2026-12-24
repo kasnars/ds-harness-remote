@@ -16,7 +16,6 @@ import { mergeCodexTitle } from './codex-session-state'
 import { codexPermissionPreset, createCodexWorkspace, loadCodexCatalog, withCodexPermission } from '../services/codex'
 import { createAcpWorkspace } from '../services/cursor'
 import type { AndroidRemoteRuntime } from '../services/remote-runtime'
-import { saveFavoriteWorkspaces, saveRecentWorkspaces } from '../services/storage'
 import type { RemoteSession, WorkspaceView } from '../types'
 import { acpClientForBackend, acpUnavailableMessage, hasAcpBackendFor } from './acp-backend-helpers'
 import type { AppState, StoreAccess } from './store-state'
@@ -63,45 +62,7 @@ export function createWorkspaceActions({ set, get, connection, getConnectionGene
     const matchesTarget = (item: { deviceId: string; key: string; workspaceId: string }) =>
       item.deviceId === device.deviceId && (item.key === stableKey || item.workspaceId === target.workspaceId)
     const current = effects.capture()
-    await effects.run(async () => {
-      if (!current()) return
-      const favorites = get().favoriteWorkspaces
-      const recent = get().recentWorkspaces
-      const nextFavorites = favorites.filter(item => !matchesTarget(item))
-      const nextRecent = recent.filter(item => !matchesTarget(item))
-      const favoriteChanged = nextFavorites.length !== favorites.length
-      const recentChanged = nextRecent.length !== recent.length
-      // The remote deletion already succeeded. Remove the shortcuts from
-      // memory even if persistence fails, and keep a local retry marker.
-      if (favoriteChanged) effects.markShortcutCleanup('favorites')
-      if (recentChanged) effects.markShortcutCleanup('recent')
-      if (favoriteChanged || recentChanged) set({
-        ...(favoriteChanged ? { favoriteWorkspaces: nextFavorites } : {}),
-        ...(recentChanged ? { recentWorkspaces: nextRecent } : {}),
-      })
-      let cleanupError: string | undefined
-      if (effects.needsShortcutCleanup('favorites')) {
-        try {
-          await saveFavoriteWorkspaces(nextFavorites)
-          effects.completeShortcutCleanup('favorites')
-        } catch (error) {
-          cleanupError = friendlyError(error)
-          effects.markShortcutCleanup('favorites', cleanupError)
-        }
-      }
-      if (!current()) return
-      if (effects.needsShortcutCleanup('recent')) {
-        try {
-          await saveRecentWorkspaces(nextRecent)
-          effects.completeShortcutCleanup('recent')
-        } catch (error) {
-          const message = friendlyError(error)
-          cleanupError ??= message
-          effects.markShortcutCleanup('recent', message)
-        }
-      }
-      if (current() && cleanupError !== undefined) set({ error: cleanupError })
-    })
+    await effects.run(() => effects.pruneCommittedShortcuts({ get, set }, item => !matchesTarget(item), current))
   }
 
   function captureConnection() {
@@ -465,12 +426,15 @@ export function createWorkspaceActions({ set, get, connection, getConnectionGene
             addedAt: Date.now(),
           }]
         try {
-          await saveFavoriteWorkspaces(next)
+          await effects.writeShortcuts('favorites', next, set)
         } catch (error) {
-          if (valid()) set({ error: friendlyError(error) })
+          if (valid()) {
+            const message = friendlyError(error)
+            if (effects.needsShortcutCleanup('favorites')) effects.reportShortcutCleanupError(message)
+            set({ error: message })
+          }
           return existing
         }
-        set({ favoriteWorkspaces: next })
         if (valid()) triggerSelectionHaptic()
         return !existing
       })
@@ -484,12 +448,15 @@ export function createWorkspaceActions({ set, get, connection, getConnectionGene
         const next = current.filter(item => effects.allowsHost(item.deviceId) && !(item.deviceId === deviceId && item.key === key))
         if (next.length === current.length) return false
         try {
-          await saveFavoriteWorkspaces(next)
+          await effects.writeShortcuts('favorites', next, set)
         } catch (error) {
-          if (valid()) set({ error: friendlyError(error) })
+          if (valid()) {
+            const message = friendlyError(error)
+            if (effects.needsShortcutCleanup('favorites')) effects.reportShortcutCleanupError(message)
+            set({ error: message })
+          }
           return false
         }
-        set({ favoriteWorkspaces: next })
         if (valid()) triggerSelectionHaptic()
         return true
       })

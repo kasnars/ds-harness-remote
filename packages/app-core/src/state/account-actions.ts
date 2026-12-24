@@ -46,12 +46,10 @@ import {
   loadTrustedHosts,
   saveChatAppearance,
   saveDefaultPermissionPreset,
-  saveFavoriteWorkspaces,
   saveCompactHistory,
   saveHapticsEnabled,
   saveHighContrast,
   saveLanguagePreference,
-  saveRecentWorkspaces,
   saveServerConfig,
   saveThemePreference,
   saveActivityDockMode,
@@ -76,6 +74,9 @@ type AccountActions = Pick<AppState,
 export function createAccountActions({ set, get }: StoreAccess, effects = new AccountEffects()): AccountActions {
   let accountGeneration = 0
   let directoryRequest: AbortController | undefined
+  // The request whose trusted snapshot has been acquired under the queue.
+  // A queued refresh can exist before it has taken any pre-removal snapshot.
+  let directoryLookup: AbortController | undefined
   let accountChanges = 0
   let lastDirectoryError: string | undefined
 
@@ -433,6 +434,8 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
           const trusted = await loadTrustedHosts()
           if (!current()) return undefined
           const session = await serverSession.authenticate(config.baseUrl, identity)
+          if (!current()) return undefined
+          directoryLookup = refresh
           return { ...session, trusted }
         })
         if (!current() || authenticated === undefined) return
@@ -440,11 +443,10 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
           preferredId: get().lastConnectedDeviceId, signal: refresh.signal,
         })
         if (!current()) return
-        const cleanupError = await exclusive(async () => {
+        await exclusive(async () => {
           // Sequential read/modify/write avoids losing removals from the same
           // trusted-host list, and no new account can publish during cleanup.
           if (!current()) return
-          const previousShortcutError = effects.shortcutCleanupError
           effects.reconcileMembers(result.memberDeviceIds)
           for (const deviceId of result.missingTrustedDeviceIds) {
             if (!sameAccount()) return
@@ -462,24 +464,29 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
           // Once started, complete local reconciliation if only a newer directory
           // request supersedes this refresh. Account changes still stop further writes.
           let cleanupError: unknown
+          let cleanupErrorFromPending = false
           const favorites = get().favoriteWorkspaces
           const nextFavorites = favorites.filter(keepShortcut)
           if (nextFavorites.length !== favorites.length || effects.needsShortcutCleanup('favorites')) {
             try {
-              await saveFavoriteWorkspaces(nextFavorites)
-              effects.completeShortcutCleanup('favorites')
-              set({ favoriteWorkspaces: nextFavorites })
-            } catch (error) { cleanupError = error }
+              await effects.writeShortcuts('favorites', nextFavorites, set)
+            } catch (error) {
+              cleanupError = error
+              cleanupErrorFromPending = effects.needsShortcutCleanup('favorites')
+            }
             if (!sameAccount()) return
           }
           const recent = get().recentWorkspaces
           const nextRecent = recent.filter(keepShortcut)
           if (nextRecent.length !== recent.length || effects.needsShortcutCleanup('recent')) {
             try {
-              await saveRecentWorkspaces(nextRecent)
-              effects.completeShortcutCleanup('recent')
-              set({ recentWorkspaces: nextRecent })
-            } catch (error) { cleanupError ??= error }
+              await effects.writeShortcuts('recent', nextRecent, set)
+            } catch (error) {
+              if (cleanupError === undefined) {
+                cleanupError = error
+                cleanupErrorFromPending = effects.needsShortcutCleanup('recent')
+              }
+            }
             if (!sameAccount()) return
           }
           const { lastConnectedDeviceId } = get()
@@ -494,48 +501,46 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
           if (pendingAutoConnectDeviceId !== undefined && !members.has(pendingAutoConnectDeviceId)) {
             set({ pendingAutoConnectDeviceId: undefined })
           }
-          if (previousShortcutError !== undefined && !effects.needsShortcutCleanup('favorites')
-            && !effects.needsShortcutCleanup('recent')) {
-            set(state => state.error === previousShortcutError ? { error: undefined } : {})
+          if (!current()) return
+          pruneHiddenOfflineHosts(hostListScope(config), new Set(result.devices.map(device => device.deviceId)))
+          const failedIds = new Set(result.lookupFailedDeviceIds ?? [])
+          const mismatchCount = result.keyMismatchDeviceIds?.length ?? 0
+          const allLookupsFailed = failedIds.size > 0 && result.devices.every(device => failedIds.has(device.deviceId))
+          const directoryError = mismatchCount > 0
+            ? zhCN.devices.identityChangedError
+            : allLookupsFailed
+              ? friendlyError(result.lookupError ?? new Error(zhCN.devices.loadFailed))
+              : cleanupError !== undefined
+                ? friendlyError(cleanupError)
+                : undefined
+          if (mismatchCount === 0 && !allLookupsFailed && cleanupErrorFromPending && directoryError !== undefined) {
+            effects.reportShortcutCleanupError(directoryError)
           }
-          return cleanupError
-        })
-        if (!current()) return
-        pruneHiddenOfflineHosts(hostListScope(config), new Set(result.devices.map(device => device.deviceId)))
-        const failedIds = new Set(result.lookupFailedDeviceIds ?? [])
-        const mismatchCount = result.keyMismatchDeviceIds?.length ?? 0
-        const allLookupsFailed = failedIds.size > 0 && result.devices.every(device => failedIds.has(device.deviceId))
-        const directoryError = mismatchCount > 0
-          ? zhCN.devices.identityChangedError
-          : allLookupsFailed
-            ? friendlyError(result.lookupError ?? new Error(zhCN.devices.loadFailed))
-            : cleanupError !== undefined
-              ? friendlyError(cleanupError)
-              : undefined
-        const previousDirectoryError = lastDirectoryError
-        lastDirectoryError = directoryError
-        set(state => {
-          const refreshedSelected = state.selectedDevice === undefined
-            ? undefined
-            : result.devices.find(device => device.deviceId === state.selectedDevice?.deviceId)
-          const staleOfflineErrorCleared = directoryError === undefined
-            && state.error !== undefined
-            && state.error === state.connection.error
-            && (state.connection.errorCode === 'HOST_OFFLINE' || state.connection.errorCode === 'DEVICE_OFFLINE')
-            && refreshedSelected?.online === true
-          return {
-            devices: result.devices,
-            selectedDevice: state.selectedDevice === undefined ? undefined : {
-              ...state.selectedDevice,
-              name: refreshedSelected?.name ?? state.selectedDevice.name,
-            },
-            refreshing: false,
-            ...(directoryError !== undefined
-              ? { error: directoryError }
-              : state.error !== undefined && (state.error === previousDirectoryError || staleOfflineErrorCleared)
-                ? { error: undefined }
-                : {}),
-          }
+          const previousDirectoryError = lastDirectoryError
+          lastDirectoryError = directoryError
+          set(state => {
+            const refreshedSelected = state.selectedDevice === undefined
+              ? undefined
+              : result.devices.find(device => device.deviceId === state.selectedDevice?.deviceId)
+            const staleOfflineErrorCleared = directoryError === undefined
+              && state.error !== undefined
+              && state.error === state.connection.error
+              && (state.connection.errorCode === 'HOST_OFFLINE' || state.connection.errorCode === 'DEVICE_OFFLINE')
+              && refreshedSelected?.online === true
+            return {
+              devices: result.devices,
+              selectedDevice: state.selectedDevice === undefined ? undefined : {
+                ...state.selectedDevice,
+                name: refreshedSelected?.name ?? state.selectedDevice.name,
+              },
+              refreshing: false,
+              ...(directoryError !== undefined
+                ? { error: directoryError }
+                : state.error !== undefined && (state.error === previousDirectoryError || staleOfflineErrorCleared)
+                  ? { error: undefined }
+                  : {}),
+            }
+          })
         })
       } catch (error) {
         if (!current()) return
@@ -548,6 +553,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
         set({ refreshing: false, error: message })
       } finally {
         if (directoryRequest === refresh) directoryRequest = undefined
+        if (directoryLookup === refresh) directoryLookup = undefined
       }
     },
 
@@ -597,12 +603,10 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
         await exclusive(async () => {
           if (!current()) return
           const favoriteWorkspaces = get().favoriteWorkspaces.map(updateShortcut)
-          await saveFavoriteWorkspaces(favoriteWorkspaces)
-          set({ favoriteWorkspaces })
+          await effects.writeShortcuts('favorites', favoriteWorkspaces, set)
           if (!current()) return
           const recentWorkspaces = get().recentWorkspaces.map(updateShortcut)
-          await saveRecentWorkspaces(recentWorkspaces)
-          set({ recentWorkspaces })
+          await effects.writeShortcuts('recent', recentWorkspaces, set)
           if (!current()) return
           set(state => ({
             devices: state.devices.map(device => device.deviceId === deviceId ? { ...device, name: renamed.name } : device),
@@ -625,41 +629,53 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
     async forgetDevice(deviceId) {
       const { config, identity } = get()
       if (config === undefined || identity === undefined) return false
+      const current = effects.capture()
       set({ busyAction: `forget:${deviceId}`, error: undefined })
       try {
         const { api } = await serverSession.authenticate(config.baseUrl, identity)
+        if (!current()) return false
         await api.removeAccountDevice(deviceId)
-        // A directory snapshot started before this successful removal cannot
-        // re-authorize the Host or republish its old trust pin.
-        directoryRequest?.abort()
-        directoryRequest = undefined
-        set({ refreshing: false })
+        // Invalidate only a refresh that acquired a pre-removal snapshot.
+        // Any refresh still waiting to acquire the shared queue will read after removal.
+        if (directoryRequest !== undefined && directoryRequest === directoryLookup) {
+          directoryRequest.abort()
+          directoryRequest = undefined
+          set({ refreshing: false })
+        }
         effects.forgetMember(deviceId)
-        if (get().selectedDevice?.deviceId === deviceId) await get().disconnect()
-        await forgetHost(deviceId)
-        if (get().lastConnectedDeviceId === deviceId) set({ lastConnectedDeviceId: undefined })
-        useAttentionStore.getState().evictHost(deviceId)
-        await clearCodexPermissionPresets(deviceId)
-        const favoriteWorkspaces = get().favoriteWorkspaces.filter(item => item.deviceId !== deviceId)
-        if (favoriteWorkspaces.length !== get().favoriteWorkspaces.length) {
-          await saveFavoriteWorkspaces(favoriteWorkspaces)
-          set({ favoriteWorkspaces })
-        }
-        const recentWorkspaces = get().recentWorkspaces.filter(item => item.deviceId !== deviceId)
-        if (recentWorkspaces.length !== get().recentWorkspaces.length) {
-          await saveRecentWorkspaces(recentWorkspaces)
-          set({ recentWorkspaces })
-        }
+        // The server has confirmed removal; no local storage failure should
+        // leave the revoked Host displayed as a current member.
         set(state => ({
           devices: state.devices.filter(device => device.deviceId !== deviceId),
-          favoriteWorkspaces,
-          recentWorkspaces,
           pendingAutoConnectDeviceId: state.pendingAutoConnectDeviceId === deviceId
-            ? undefined
-            : state.pendingAutoConnectDeviceId,
-          busyAction: undefined,
+            ? undefined : state.pendingAutoConnectDeviceId,
         }))
-        return true
+        let localError: unknown
+        let localErrorRetryableByDirectory = true
+        const attemptLocal = async (operation: () => Promise<void>, directoryCanRetry = false) => {
+          if (!current()) return
+          try { await operation() } catch (error) {
+            localError ??= error
+            localErrorRetryableByDirectory &&= directoryCanRetry
+          }
+        }
+        await attemptLocal(async () => {
+          if (get().selectedDevice?.deviceId === deviceId) await get().disconnect()
+        })
+        await attemptLocal(async () => {
+          await forgetHost(deviceId)
+          if (get().lastConnectedDeviceId === deviceId) set({ lastConnectedDeviceId: undefined })
+        }, true)
+        if (current()) useAttentionStore.getState().evictHost(deviceId)
+        await attemptLocal(() => clearCodexPermissionPresets(deviceId))
+        // Local trust/preset storage and shortcut storage are independent:
+        // failure of one must not leave the other list looking authorized.
+        const cleanupError = await effects.pruneCommittedShortcuts({ get, set }, item => item.deviceId !== deviceId, current)
+        if (!current()) return false
+        const localMessage = localError !== undefined ? friendlyError(localError) : undefined
+        if (localMessage !== undefined && localErrorRetryableByDirectory) lastDirectoryError = localMessage
+        set({ busyAction: undefined, ...(localMessage !== undefined ? { error: localMessage } : {}) })
+        return localError === undefined && cleanupError === undefined
       } catch (error) {
         set({ busyAction: undefined, error: friendlyError(error) })
         return false

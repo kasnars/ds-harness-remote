@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   authenticate: vi.fn(),
   listDevices: vi.fn(),
   removeAccountDevice: vi.fn(),
+  renameAccountDevice: vi.fn(),
   deviceFor: vi.fn(),
   getPresence: vi.fn(),
   signInWith: vi.fn(),
@@ -73,14 +74,14 @@ function createStore() {
     getConnectionGeneration: () => runtime.connectionGeneration,
     closeActiveCursorStream: async () => undefined,
   }, effects))
-  return { ...access, runtime }
+  return { ...access, runtime, effects }
 }
 function prepare() {
   vi.resetAllMocks()
   mocks.keys.clear()
   mocks.authenticate.mockResolvedValue({ api: {
     listDevices: mocks.listDevices, deviceFor: mocks.deviceFor, getPresence: mocks.getPresence,
-    removeAccountDevice: mocks.removeAccountDevice,
+    removeAccountDevice: mocks.removeAccountDevice, renameAccountDevice: mocks.renameAccountDevice,
   } })
   mocks.deviceFor.mockImplementation(async (id: string) => ({ ...host(id), role: 'host' }))
   mocks.getPresence.mockResolvedValue({ online: false })
@@ -373,4 +374,260 @@ it('removes deleted workspace shortcuts from memory, reports save failures and r
     await restarted.get().bootstrap()
     await expectShortcuts(restarted, ['retained'], 'removed')
   } })), prepare)
+})
+
+function setupWorkspaceDeletion(store: ReturnType<typeof createStore>, workspaces: WorkspaceView[], deviceId = 'retained') {
+  const workspaceDelete = vi.fn(async () => undefined)
+  const proxy = { workspaceDelete }
+  Object.assign(store.runtime.connection, { requireProxy: () => proxy })
+  store.set({
+    connection: { phase: 'connected', stats: { mode: 'Relay', connected: true } },
+    selectedDevice: host(deviceId), workspaces,
+  })
+  return workspaceDelete
+}
+
+const recentOnly = { ...shortcut('retained'), key: 'recent-only', workspaceId: 'recent-only' }
+const favoriteOnly = { ...shortcut('retained'), key: 'favorite-only', workspaceId: 'favorite-only' }
+const recentTarget = { ...newWorkspace, workspaceId: recentOnly.workspaceId }
+const favoriteTarget = { ...newWorkspace, workspaceId: favoriteOnly.workspaceId }
+
+async function prepareTwoShortcutFailures() {
+  await seed('A', ['retained'], 'retained')
+  await saveFavoriteWorkspaces([favoriteOnly, shortcut('retained')])
+  await saveRecentWorkspaces([recentOnly, shortcut('retained')])
+  mocks.listDevices.mockResolvedValue([host('retained')])
+  const store = createStore()
+  await store.get().bootstrap()
+  const workspaceDelete = setupWorkspaceDeletion(store, [recentTarget, favoriteTarget, newWorkspace])
+  mocks.beforeWrite.mockImplementation(async (key: string) => {
+    if (key.includes('recent-workspaces')) throw new Error('recent storage failure')
+  })
+  expect(await store.get().workspaceDelete(recentTarget.workspaceId)).toBe(true)
+  expect(store.get().error).toContain('recent storage failure')
+  mocks.beforeWrite.mockImplementation(async (key: string) => {
+    if (key.includes('favorite-workspaces')) throw new Error('favorite storage failure')
+    if (key.includes('recent-workspaces')) throw new Error('recent storage failure')
+  })
+  expect(await store.get().workspaceDelete(favoriteTarget.workspaceId)).toBe(true)
+  expect(store.get().error).toContain('favorite storage failure')
+  expect(store.get().favoriteWorkspaces).toEqual([shortcut('retained')])
+  expect(store.get().recentWorkspaces).toEqual([shortcut('retained')])
+  return { store, workspaceDelete }
+}
+
+it('clears the actually displayed shortcut error regardless of failure order, but preserves unrelated errors', async () => {
+  await runScenarios([false, true].map(preserve => ({ name: preserve ? 'unrelated error' : 'last displayed error', run: async () => {
+    const { store, workspaceDelete } = await prepareTwoShortcutFailures()
+    mocks.beforeWrite.mockReset()
+    if (preserve) store.set({ error: 'unrelated action failure' })
+    await store.get().refreshDevices()
+    await expectShortcuts(store, ['retained'], 'retained')
+    expect(store.get().error).toBe(preserve ? 'unrelated action failure' : undefined)
+    expect(workspaceDelete).toHaveBeenCalledTimes(2)
+  }})), prepare)
+})
+
+it('repairs pending deleted shortcut snapshots through ordinary favorite and recent writes', async () => {
+  const { store, workspaceDelete } = await prepareTwoShortcutFailures()
+  mocks.beforeWrite.mockReset()
+  expect(await store.get().toggleFavoriteWorkspace(newWorkspace)).toBe(true)
+  expect(await loadFavoriteWorkspaces()).toEqual(store.get().favoriteWorkspaces)
+  expect(store.effects.needsShortcutCleanup('favorites')).toBe(false)
+  expect(store.effects.needsShortcutCleanup('recent')).toBe(true)
+  expect(store.get().error).toContain('favorite storage failure')
+  await store.runtime.rememberRecentWorkspace(newSession)
+  expect(await loadRecentWorkspaces()).toEqual(store.get().recentWorkspaces)
+  expect(store.effects.needsShortcutCleanup('recent')).toBe(false)
+  expect(store.get().error).toBeUndefined()
+  const writes = mocks.beforeWrite.mock.calls.length
+  await store.get().refreshDevices()
+  expect(mocks.beforeWrite.mock.calls.length).toBe(writes)
+  expect(workspaceDelete).toHaveBeenCalledTimes(2)
+})
+
+it('recovers a pending deletion through Host renaming without preserving dirty snapshots', async () => {
+  const { store } = await prepareTwoShortcutFailures()
+  mocks.beforeWrite.mockReset()
+  mocks.renameAccountDevice.mockResolvedValue({ name: 'Renamed Host' })
+  expect(await store.get().renameDevice('retained', 'Renamed Host')).toBe(true)
+  expect(store.get().favoriteWorkspaces.map(item => item.deviceName)).toEqual(['Renamed Host'])
+  expect(store.get().recentWorkspaces.map(item => item.deviceName)).toEqual(['Renamed Host'])
+  expect(await loadFavoriteWorkspaces()).toEqual(store.get().favoriteWorkspaces)
+  expect(await loadRecentWorkspaces()).toEqual(store.get().recentWorkspaces)
+  expect(store.effects.needsShortcutCleanup('favorites')).toBe(false)
+  expect(store.effects.needsShortcutCleanup('recent')).toBe(false)
+})
+
+it('does not carry deleted shortcuts into a different account when recovery is pending', async () => {
+  const { store } = await prepareTwoShortcutFailures()
+  mocks.beforeWrite.mockReset()
+  mocks.signInWith.mockResolvedValue({ account: 'B', loginMethod: 'password' })
+  mocks.listDevices.mockResolvedValue([])
+  expect(await store.get().configureServer(url, 'B', 'test-password')).toBe(true)
+  expect(store.get().account).toBe('B')
+  await expectShortcuts(store, [])
+  expect(store.effects.needsShortcutCleanup('favorites')).toBe(false)
+  expect(store.effects.needsShortcutCleanup('recent')).toBe(false)
+  expect(store.get().error).toBeUndefined()
+})
+
+it('keeps a post-removal queued refresh, even if local cleanup fails', async () => {
+  await runScenarios([
+    { name: 'normal removal', fail: false },
+    { name: 'local shortcut write fails once', fail: true },
+  ].map(({ name, fail }) => ({ name, run: async () => {
+    const ids = ['removed', 'retained']
+    await seed('A', ids, 'removed')
+    mocks.listDevices.mockResolvedValue(ids.map(host))
+    const store = createStore()
+    await store.get().bootstrap()
+    const entered = deferred(), release = deferred()
+    mocks.removeAccountDevice.mockImplementationOnce(async () => {
+      entered.resolve()
+      await release.promise
+      mocks.listDevices.mockResolvedValue([host('retained')])
+    })
+    if (fail) {
+      let failed = false
+      mocks.beforeWrite.mockImplementation(async (key: string) => {
+        if (!failed && key.includes('favorite-workspaces')) {
+          failed = true
+          throw new Error('storage unavailable')
+        }
+      })
+    }
+    const forgetting = store.get().forgetDevice('removed')
+    await entered.promise
+    const listCalls = mocks.listDevices.mock.calls.length
+    const queuedRefresh = store.get().refreshDevices()
+    release.resolve()
+    await Promise.all([forgetting, queuedRefresh])
+    expect(mocks.removeAccountDevice).toHaveBeenCalledTimes(1)
+    expect(mocks.listDevices).toHaveBeenCalledTimes(listCalls + 1)
+    expect(store.get().refreshing).toBe(false)
+    expect(store.get().devices.map(item => item.deviceId)).toEqual(['retained'])
+    await expectShortcuts(store, ['retained'])
+  }})), prepare)
+})
+
+it('tracks a newly displayed retry error and clears it when ordinary writes recover', async () => {
+  const { store } = await prepareTwoShortcutFailures()
+  mocks.beforeWrite.mockImplementation(async (key: string) => {
+    if (key.includes('favorite-workspaces')) throw new Error('refresh favorite failure')
+    if (key.includes('recent-workspaces')) throw new Error('refresh recent failure')
+  })
+  await store.get().refreshDevices()
+  expect(store.get().error).toContain('refresh favorite failure')
+
+  mocks.beforeWrite.mockImplementation(async (key: string) => {
+    if (key.includes('favorite-workspaces')) throw new Error('favorite retry failed again')
+  })
+  expect(await store.get().toggleFavoriteWorkspace(newWorkspace)).toBe(false)
+  expect(store.get().error).toContain('favorite retry failed again')
+  mocks.beforeWrite.mockReset()
+  expect(await store.get().removeFavoriteWorkspace('retained', 'workspace-retained')).toBe(true)
+  expect(store.get().favoriteWorkspaces).toEqual([])
+  expect(store.effects.needsShortcutCleanup('favorites')).toBe(false)
+  expect(store.effects.needsShortcutCleanup('recent')).toBe(true)
+  await store.runtime.rememberRecentWorkspace(newSession)
+  expect(store.effects.needsShortcutCleanup('recent')).toBe(false)
+  expect(store.get().error).toBeUndefined()
+  expect(await loadFavoriteWorkspaces()).toEqual([])
+  expect(await loadRecentWorkspaces()).toEqual(store.get().recentWorkspaces)
+})
+
+it('repairs pending deleted shortcuts during an explicit Host removal', async () => {
+  const { store } = await prepareTwoShortcutFailures()
+  mocks.beforeWrite.mockReset()
+  expect(await store.get().forgetDevice('retained')).toBe(true)
+  await expectShortcuts(store, [])
+  expect(store.get().devices).toEqual([])
+  expect(store.effects.needsShortcutCleanup('recent')).toBe(false)
+  expect(store.effects.needsShortcutCleanup('favorites')).toBe(false)
+  expect(store.get().error).toBeUndefined()
+  expect(mocks.removeAccountDevice).toHaveBeenCalledTimes(1)
+})
+
+it('publishes removal and keeps the new refresh even when local trust cleanup fails', async () => {
+  await seed('A', ['removed', 'retained'], 'removed')
+  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  const store = createStore()
+  await store.get().bootstrap()
+  const oldEntered = deferred(), oldRelease = deferred()
+  mocks.listDevices.mockImplementationOnce(async () => {
+    oldEntered.resolve()
+    await oldRelease.promise
+    return ['removed', 'retained'].map(host)
+  })
+  const oldRefresh = store.get().refreshDevices()
+  await oldEntered.promise
+  const removalEntered = deferred(), removalRelease = deferred()
+  mocks.removeAccountDevice.mockImplementationOnce(async () => {
+    removalEntered.resolve()
+    await removalRelease.promise
+    mocks.listDevices.mockResolvedValue([host('retained')])
+  })
+  const forgetting = store.get().forgetDevice('removed')
+  await removalEntered.promise
+  const newRefresh = store.get().refreshDevices()
+  const pinFailed = deferred(), refreshReleased = deferred()
+  let pinFailure = true
+  mocks.beforeWrite.mockImplementation(async (key: string) => {
+    if (key.includes('trusted-hosts') && pinFailure) {
+      pinFailure = false
+      pinFailed.resolve()
+      throw new Error('pin storage unavailable')
+    }
+    if (key.includes('trusted-hosts')) await refreshReleased.promise
+  })
+  removalRelease.resolve()
+  await pinFailed.promise
+  expect(await forgetting).toBe(false)
+  expect(store.get().devices.map(item => item.deviceId)).toEqual(['retained'])
+  expect(store.get().favoriteWorkspaces).toEqual([shortcut('retained')])
+  expect(store.get().recentWorkspaces).toEqual([shortcut('retained')])
+  expect(store.get().refreshing).toBe(true)
+  oldRelease.resolve()
+  await oldRefresh
+  refreshReleased.resolve()
+  await newRefresh
+  expect(store.get().refreshing).toBe(false)
+  expect(store.get().devices.map(item => item.deviceId)).toEqual(['retained'])
+  expect((await loadTrustedHosts()).map(item => item.deviceId)).toEqual(['retained'])
+  await expectShortcuts(store, ['retained'])
+  expect(store.get().error).toBeUndefined()
+  expect(mocks.removeAccountDevice).toHaveBeenCalledTimes(1)
+})
+
+it('does not cancel a refresh queued behind a removal that has not entered the account queue yet', async () => {
+  await seed('A', ['removed', 'retained'], 'removed')
+  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  const store = createStore()
+  await store.get().bootstrap()
+  store.set({ selectedDevice: host('retained'), workspaces: [newWorkspace] })
+  const entered = deferred(), release = deferred()
+  mocks.beforeWrite.mockImplementationOnce(async (key: string) => {
+    if (key.includes('favorite-workspaces')) {
+      entered.resolve()
+      await release.promise
+    }
+  })
+  const favorite = store.get().toggleFavoriteWorkspace(newWorkspace)
+  await entered.promise
+  mocks.removeAccountDevice.mockImplementationOnce(async () => {
+    mocks.listDevices.mockResolvedValue([host('retained')])
+  })
+  const listCalls = mocks.listDevices.mock.calls.length
+  const forgetting = store.get().forgetDevice('removed')
+  const queuedRefresh = store.get().refreshDevices()
+  release.resolve()
+  await Promise.all([favorite, forgetting, queuedRefresh])
+  expect(mocks.removeAccountDevice).toHaveBeenCalledTimes(1)
+  expect(mocks.listDevices).toHaveBeenCalledTimes(listCalls + 1)
+  expect(store.get().refreshing).toBe(false)
+  expect(store.get().devices.map(item => item.deviceId)).toEqual(['retained'])
+  expect(store.get().favoriteWorkspaces.map(item => item.workspaceId)).toEqual(['workspace-retained', newWorkspace.workspaceId])
+  expect(await loadFavoriteWorkspaces()).toEqual(store.get().favoriteWorkspaces)
+  expect(await loadRecentWorkspaces()).toEqual([shortcut('retained')])
 })

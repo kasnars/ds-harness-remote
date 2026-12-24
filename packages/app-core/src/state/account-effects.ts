@@ -1,3 +1,8 @@
+import { friendlyError } from '../lib/errors'
+import { saveFavoriteWorkspaces, saveRecentWorkspaces } from '../services/storage'
+import type { WorkspaceShortcut } from '../types'
+import type { StoreAccess } from './store-state'
+
 type ShortcutList = 'favorites' | 'recent'
 
 /** Serializes account-scoped local preference writes with account transitions.
@@ -8,23 +13,71 @@ export class AccountEffects {
   private changes = 0
   private members: Set<string> | undefined
   private readonly forgotten = new Set<string>()
-  // A committed workspace deletion updates memory even if SecureStore is
-  // temporarily unavailable. Retry those snapshots on a later directory refresh.
-  private readonly shortcutCleanup = new Map<ShortcutList, string | undefined>()
+  // A committed deletion updates memory even if SecureStore is unavailable.
+  // Track dirty lists and the error actually shown, not an arbitrary field error.
+  private readonly shortcutCleanup = new Set<ShortcutList>()
+  private displayedShortcutCleanupError: string | undefined
 
   needsShortcutCleanup(list: ShortcutList): boolean { return this.shortcutCleanup.has(list) }
 
-  markShortcutCleanup(list: ShortcutList, error?: string): void {
-    this.shortcutCleanup.set(list, error ?? this.shortcutCleanup.get(list))
+  reportShortcutCleanupError(message: string): void {
+    this.displayedShortcutCleanupError = message
   }
 
-  completeShortcutCleanup(list: ShortcutList): void { this.shortcutCleanup.delete(list) }
-
-  get shortcutCleanupError(): string | undefined {
-    return [...this.shortcutCleanup.values()].find(value => value !== undefined)
+  clearShortcutCleanup(): void {
+    this.shortcutCleanup.clear()
+    this.displayedShortcutCleanupError = undefined
   }
 
-  clearShortcutCleanup(): void { this.shortcutCleanup.clear() }
+  /** Called only inside run(): complete any pending local retry on every successful write. */
+  async writeShortcuts(list: ShortcutList, items: WorkspaceShortcut[], set: StoreAccess['set']): Promise<void> {
+    const next = items.filter(item => this.allowsHost(item.deviceId))
+    if (list === 'favorites') await saveFavoriteWorkspaces(next)
+    else await saveRecentWorkspaces(next)
+    this.shortcutCleanup.delete(list)
+    const repairedError = this.shortcutCleanup.size === 0 ? this.displayedShortcutCleanupError : undefined
+    if (this.shortcutCleanup.size === 0) this.displayedShortcutCleanupError = undefined
+    set(state => ({
+      ...(list === 'favorites' ? { favoriteWorkspaces: next } : { recentWorkspaces: next }),
+      ...(repairedError !== undefined && state.error === repairedError ? { error: undefined } : {}),
+    }))
+  }
+
+  /** Remote deletion is already confirmed; update memory and retry only local writes.
+   * The caller owns the account queue. Never repeat the remote mutation. */
+  async pruneCommittedShortcuts(
+    { get, set }: StoreAccess,
+    keep: (item: WorkspaceShortcut) => boolean,
+    current: () => boolean,
+  ): Promise<string | undefined> {
+    if (!current()) return undefined
+    const { favoriteWorkspaces, recentWorkspaces } = get()
+    const favorites = favoriteWorkspaces.filter(keep)
+    const recent = recentWorkspaces.filter(keep)
+    const favoriteChanged = favorites.length !== favoriteWorkspaces.length
+    const recentChanged = recent.length !== recentWorkspaces.length
+    if (favoriteChanged) this.shortcutCleanup.add('favorites')
+    if (recentChanged) this.shortcutCleanup.add('recent')
+    if (favoriteChanged || recentChanged) set({
+      ...(favoriteChanged ? { favoriteWorkspaces: favorites } : {}),
+      ...(recentChanged ? { recentWorkspaces: recent } : {}),
+    })
+    let cleanupError: string | undefined
+    for (const list of ['favorites', 'recent'] as const) {
+      if (!current()) return cleanupError
+      if (!this.needsShortcutCleanup(list)) continue
+      try {
+        await this.writeShortcuts(list, list === 'favorites' ? favorites : recent, set)
+      } catch (error) {
+        cleanupError ??= friendlyError(error)
+      }
+    }
+    if (current() && cleanupError !== undefined) {
+      this.reportShortcutCleanupError(cleanupError)
+      set({ error: cleanupError })
+    }
+    return cleanupError
+  }
 
   run<T>(operation: () => Promise<T>): Promise<T> {
     const next = this.tail.then(operation)

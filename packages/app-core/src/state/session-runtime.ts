@@ -9,7 +9,6 @@ import { codexModelSelectionFromSession, loadCodexModels } from '../services/cod
 import { cursorNativeId } from '../services/cursor'
 import { connectionLog } from '../services/connection-log'
 import { AndroidRemoteRuntime } from '../services/remote-runtime'
-import { saveRecentWorkspaces } from '../services/storage'
 import type { ModelSelection, MuxStreamFrame, RemoteSession, SessionModels, WorkspaceShortcut, WorkspaceView } from '../types'
 import { acpClientForBackend, acpUnavailableMessage, hasAcpBackendFor } from './acp-backend-helpers'
 import { reconcileAcpStream } from './acp-reconcile'
@@ -783,12 +782,11 @@ export class SessionRuntime {
           this.accountEffects.allowsHost(item.deviceId) && !(item.deviceId === device.deviceId && item.key === key)),
       ].slice(0, RECENT_WORKSPACE_LIMIT)
       try {
-        await saveRecentWorkspaces(next)
+        await this.accountEffects.writeShortcuts('recent', next, this.store.set)
       } catch {
         // The shortcut list is a convenience; a storage failure must not fail the visit.
         return
       }
-      this.store.set({ recentWorkspaces: next })
     })
   }
 
