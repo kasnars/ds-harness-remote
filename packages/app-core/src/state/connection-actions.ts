@@ -298,8 +298,10 @@ export function createConnectionActions({ get, set, runtime }: SessionAccess, ef
           await saveLanSuccess(lanScope, localNetwork && connectedStats.mode === 'LAN' && confirmed)
         } catch { /* Optional hint only. */ }
         if (generation !== runtime.connectionGeneration) return false
+        // Preference persistence is serialized with account cleanup, but must
+        // not delay session recovery behind unrelated account network requests.
         // A storage failure must not retire an authenticated, usable carrier.
-        await effects.run(async () => {
+        void effects.run(async () => {
           if (!validAccount() || generation !== runtime.connectionGeneration || !effects.allowsHost(device.deviceId)) return
           try { await saveLastConnectedDeviceId(device.deviceId) } catch { /* best-effort preference */ }
           set({ lastConnectedDeviceId: device.deviceId })
