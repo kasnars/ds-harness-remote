@@ -1,3 +1,4 @@
+import { connectionLog } from '../services/connection-log'
 import { normalizeServerUrl } from '../lib/server-url'
 import { triggerResultHaptic } from '../ui/haptics'
 import { resolveAutoConnectDevice } from '../lib/auto-connect'
@@ -77,6 +78,16 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
   // The request whose trusted snapshot has been acquired under the queue.
   // A queued refresh can exist before it has taken any pre-removal snapshot.
   let directoryLookup: AbortController | undefined
+  let directoryFlight: { promise: Promise<void>; current: () => boolean } | undefined
+  let recentDirectory: { at: number; current: () => boolean } | undefined
+  function invalidateDirectory() {
+    directoryRequest?.abort()
+    directoryRequest = undefined
+    directoryLookup = undefined
+    directoryFlight = undefined
+    recentDirectory = undefined
+    set({ refreshing: false, startupHostName: undefined, startupPins: undefined })
+  }
   let accountChanges = 0
   let lastDirectoryError: string | undefined
   let renameSequence = 0
@@ -93,13 +104,12 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
     return () => generation === accountGeneration && get().config === config && get().identity === identity
   }
 
-  async function change<T>(operation: () => Promise<T>, refresh = false): Promise<T> {
+  async function change<T>(operation: () => Promise<T>, refresh: boolean | 'startup' = false): Promise<T> {
     const generation = ++accountGeneration
-    directoryRequest?.abort()
-    directoryRequest = undefined
     ++accountChanges
     effects.beginChange()
-    set({ refreshing: false, pendingAutoConnectDeviceId: undefined })
+    invalidateDirectory()
+    set({ pendingAutoConnectDeviceId: undefined })
     let result: T
     try {
       result = await exclusive(async () => {
@@ -118,7 +128,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
       effects.endChange()
     }
     if (refresh && (result === true || result === undefined) && accountChanges === 0 && generation === accountGeneration) {
-      await get().refreshDevices()
+      await get().refreshDevices(refresh === 'startup' ? 'startup' : undefined)
     }
     return result
   }
@@ -430,7 +440,10 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
       }
     },
 
-    async refreshDevices() {
+    async refreshDevices(mode) {
+      if (mode !== 'force' && directoryFlight?.current()) return directoryFlight.promise
+      if (mode === 'auto' && recentDirectory?.current() && performance.now() - recentDirectory.at < 3_000) return
+      recentDirectory = undefined
       const { config, identity } = get()
       if (accountChanges > 0 || config === undefined || identity === undefined) return
       const sameAccount = captureAccount()
@@ -438,139 +451,177 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
       const refresh = new AbortController()
       directoryRequest = refresh
       const current = () => sameAccount() && !refresh.signal.aborted && accountChanges === 0
-      set({ refreshing: true })
-      try {
-        const authenticated = await exclusive(async () => {
-          if (!current()) return undefined
-          const trusted = await loadTrustedHosts()
-          if (!current()) return undefined
-          const session = await serverSession.authenticate(config.baseUrl, identity)
-          if (!current()) return undefined
-          directoryLookup = refresh
-          return { ...session, trusted }
-        })
-        if (!current() || authenticated === undefined) return
-        const result = await reconcileTrustedDevices(authenticated.api, authenticated.trusted, {
-          preferredId: get().lastConnectedDeviceId, signal: refresh.signal,
-        })
-        if (!current()) return
-        await exclusive(async () => {
-          // Sequential read/modify/write avoids losing removals from the same
-          // trusted-host list, and no new account can publish during cleanup.
-          if (!current()) return
-          effects.reconcileMembers(result.memberDeviceIds)
-          for (const deviceId of result.missingTrustedDeviceIds) {
-            if (!sameAccount()) return
-            await forgetHost(deviceId)
-            if (get().lastConnectedDeviceId === deviceId) set({ lastConnectedDeviceId: undefined })
-            if (!sameAccount()) return
-            await clearCodexPermissionPresets(deviceId)
-          }
-          if (!sameAccount()) return
-          // Use the membership list, not the resolved/online directory. A
-          // missing descriptor does not mean a Host has been removed, and a
-          // stale shortcut may outlive its trust pin (e.g. after an upgrade).
-          const members = new Set(result.memberDeviceIds)
-          const keepShortcut = (item: WorkspaceShortcut) => members.has(item.deviceId)
-          // Once started, complete local reconciliation if only a newer directory
-          // request supersedes this refresh. Account changes still stop further writes.
-          let cleanupError: unknown
-          let cleanupErrorFromPending = false
-          const favorites = get().favoriteWorkspaces
-          const nextFavorites = favorites.filter(keepShortcut)
-          if (nextFavorites.length !== favorites.length || effects.needsShortcutCleanup('favorites')) {
-            try {
-              await effects.writeShortcuts('favorites', nextFavorites, set)
-            } catch (error) {
-              cleanupError = error
-              cleanupErrorFromPending = effects.needsShortcutCleanup('favorites')
-            }
-            if (!sameAccount()) return
-          }
-          const recent = get().recentWorkspaces
-          const nextRecent = recent.filter(keepShortcut)
-          if (nextRecent.length !== recent.length || effects.needsShortcutCleanup('recent')) {
-            try {
-              await effects.writeShortcuts('recent', nextRecent, set)
-            } catch (error) {
-              if (cleanupError === undefined) {
-                cleanupError = error
-                cleanupErrorFromPending = effects.needsShortcutCleanup('recent')
-              }
-            }
-            if (!sameAccount()) return
-          }
-          const { lastConnectedDeviceId } = get()
-          if (lastConnectedDeviceId !== undefined && !members.has(lastConnectedDeviceId)) {
-            try {
-              await clearLastConnectedDeviceId()
-              set({ lastConnectedDeviceId: undefined })
-            } catch (error) { cleanupError ??= error }
-            if (!sameAccount()) return
-          }
-          const { pendingAutoConnectDeviceId } = get()
-          if (pendingAutoConnectDeviceId !== undefined && !members.has(pendingAutoConnectDeviceId)) {
-            set({ pendingAutoConnectDeviceId: undefined })
-          }
-          if (!current()) return
-          pruneHiddenOfflineHosts(hostListScope(config), new Set(result.devices.map(device => device.deviceId)))
-          const failedIds = new Set(result.lookupFailedDeviceIds ?? [])
-          const mismatchCount = result.keyMismatchDeviceIds?.length ?? 0
-          const allLookupsFailed = failedIds.size > 0 && result.devices.every(device => failedIds.has(device.deviceId))
-          const directoryError = mismatchCount > 0
-            ? zhCN.devices.identityChangedError
-            : allLookupsFailed
-              ? friendlyError(result.lookupError ?? new Error(zhCN.devices.loadFailed))
-              : cleanupError !== undefined
-                ? friendlyError(cleanupError)
-                : undefined
-          if (mismatchCount === 0 && !allLookupsFailed && cleanupErrorFromPending && directoryError !== undefined) {
-            effects.reportShortcutCleanupError(directoryError)
-          }
-          const previousDirectoryError = lastDirectoryError
-          lastDirectoryError = directoryError
-          set(state => {
-            const refreshedSelected = state.selectedDevice === undefined
-              ? undefined
-              : result.devices.find(device => device.deviceId === state.selectedDevice?.deviceId)
-            const staleOfflineErrorCleared = directoryError === undefined
-              && state.error !== undefined
-              && state.error === state.connection.error
-              && (state.connection.errorCode === 'HOST_OFFLINE' || state.connection.errorCode === 'DEVICE_OFFLINE')
-              && refreshedSelected?.online === true
-            return {
-              devices: result.devices,
-              selectedDevice: state.selectedDevice === undefined ? undefined : {
-                ...state.selectedDevice,
-                name: refreshedSelected?.name ?? state.selectedDevice.name,
-              },
-              refreshing: false,
-              ...(directoryError !== undefined
-                ? { error: directoryError }
-                : state.error !== undefined && (state.error === previousDirectoryError || staleOfflineErrorCleared)
-                  ? { error: undefined }
-                  : {}),
-            }
+      const run = async () => {
+        const started = Date.now()
+        try {
+          const authenticated = await exclusive(async () => {
+            if (!current()) return undefined
+            // Drain both reads before releasing the credential write lock.
+            const [pins, auth] = await Promise.allSettled([
+              loadTrustedHosts(), serverSession.authenticate(config.baseUrl, identity),
+            ])
+            if (auth.status === 'rejected') throw auth.reason
+            if (pins.status === 'rejected') throw pins.reason
+            if (!current()) return undefined
+            directoryLookup = refresh
+            const trusted = pins.value
+            const session = auth.value
+            return { ...session, trusted }
           })
-        })
-      } catch (error) {
-        if (!current()) return
-        if (isSessionAuthError(error)) {
-          await get().requireReauth(friendlyError(error))
-          return
+          if (!current() || authenticated === undefined) return
+          // A pin can select a dial target, never grant access or assert presence.
+          const credentials = authenticated.credentials
+          if (mode === 'startup' && credentials?.serverUrl === config.baseUrl
+            && credentials.deviceId === identity.deviceId && credentials.account === config.account) {
+            const startupPins = authenticated.trusted.filter(host => host.trusted && host.role !== 'client'
+              && host.identityKey && host.membershipId && host.deviceId)
+            if (startupPins.length) set({ startupPins })
+          }
+          const lastId = get().lastConnectedDeviceId
+          if (lastId && !get().selectedDevice) {
+            set({ startupHostName: authenticated.trusted.find(host => host.deviceId === lastId)?.name ?? '' })
+          }
+          const result = await reconcileTrustedDevices(authenticated.api, authenticated.trusted, {
+            signal: refresh.signal,
+          })
+          if (!current()) return
+          // Remove revoked targets from routing before disconnect clears selectedDevice.
+          const denied = new Set([...result.missingTrustedDeviceIds, ...(result.keyMismatchDeviceIds ?? []),
+            ...(result.unavailableDeviceIds ?? [])])
+          set(state => ({
+            startupPins: state.startupPins?.filter(host => !denied.has(host.deviceId)),
+            ...(denied.size ? { devices: state.devices.filter(host => !denied.has(host.deviceId)) } : {}),
+          }))
+          const selected = get().selectedDevice
+          if (selected && denied.has(selected.deviceId)) {
+            await get().disconnect()
+            if (!current()) return
+          }
+          await exclusive(async () => {
+            // Sequential read/modify/write avoids losing removals from the same
+            // trusted-host list, and no new account can publish during cleanup.
+            if (!current()) return
+            effects.reconcileMembers(result.memberDeviceIds)
+            for (const deviceId of result.missingTrustedDeviceIds) {
+              if (!sameAccount()) return
+              await forgetHost(deviceId)
+              if (get().lastConnectedDeviceId === deviceId) set({ lastConnectedDeviceId: undefined })
+              if (!sameAccount()) return
+              await clearCodexPermissionPresets(deviceId)
+            }
+            if (!sameAccount()) return
+            // Use the membership list, not the resolved/online directory. A
+            // missing descriptor does not mean a Host has been removed, and a
+            // stale shortcut may outlive its trust pin (e.g. after an upgrade).
+            const members = new Set(result.memberDeviceIds)
+            const keepShortcut = (item: WorkspaceShortcut) => members.has(item.deviceId)
+            // Once started, complete local reconciliation if only a newer directory
+            // request supersedes this refresh. Account changes still stop further writes.
+            let cleanupError: unknown
+            let cleanupErrorFromPending = false
+            const favorites = get().favoriteWorkspaces
+            const nextFavorites = favorites.filter(keepShortcut)
+            if (nextFavorites.length !== favorites.length || effects.needsShortcutCleanup('favorites')) {
+              try {
+                await effects.writeShortcuts('favorites', nextFavorites, set)
+              } catch (error) {
+                cleanupError = error
+                cleanupErrorFromPending = effects.needsShortcutCleanup('favorites')
+              }
+              if (!sameAccount()) return
+            }
+            const recent = get().recentWorkspaces
+            const nextRecent = recent.filter(keepShortcut)
+            if (nextRecent.length !== recent.length || effects.needsShortcutCleanup('recent')) {
+              try {
+                await effects.writeShortcuts('recent', nextRecent, set)
+              } catch (error) {
+                if (cleanupError === undefined) {
+                  cleanupError = error
+                  cleanupErrorFromPending = effects.needsShortcutCleanup('recent')
+                }
+              }
+              if (!sameAccount()) return
+            }
+            const { lastConnectedDeviceId } = get()
+            if (lastConnectedDeviceId !== undefined && !members.has(lastConnectedDeviceId)) {
+              try {
+                await clearLastConnectedDeviceId()
+                set({ lastConnectedDeviceId: undefined })
+              } catch (error) { cleanupError ??= error }
+              if (!sameAccount()) return
+            }
+            const { pendingAutoConnectDeviceId } = get()
+            if (pendingAutoConnectDeviceId !== undefined && !members.has(pendingAutoConnectDeviceId)) {
+              set({ pendingAutoConnectDeviceId: undefined })
+            }
+            if (!current()) return
+            pruneHiddenOfflineHosts(hostListScope(config), new Set(result.devices.map(device => device.deviceId)))
+            // Only a successful reconciliation is reusable by automatic refreshes.
+            if (cleanupError === undefined) recentDirectory = { at: performance.now(), current: sameAccount }
+            const mismatchCount = result.keyMismatchDeviceIds?.length ?? 0
+            const directoryError = mismatchCount > 0
+              ? zhCN.devices.identityChangedError
+              : cleanupError !== undefined ? friendlyError(cleanupError) : undefined
+            if (mismatchCount === 0 && cleanupErrorFromPending && directoryError !== undefined) {
+              effects.reportShortcutCleanupError(directoryError)
+            }
+            const previousDirectoryError = lastDirectoryError
+            lastDirectoryError = directoryError
+            set(state => {
+              const refreshedSelected = state.selectedDevice === undefined
+                ? undefined
+                : result.devices.find(device => device.deviceId === state.selectedDevice?.deviceId)
+              const staleOfflineErrorCleared = directoryError === undefined
+                && state.error !== undefined
+                && state.error === state.connection.error
+                && (state.connection.errorCode === 'HOST_OFFLINE' || state.connection.errorCode === 'DEVICE_OFFLINE')
+                && refreshedSelected?.online === true
+              return {
+                devices: result.devices,
+                startupPins: undefined,
+                selectedDevice: state.selectedDevice === undefined ? undefined : {
+                  ...state.selectedDevice,
+                  name: refreshedSelected?.name ?? state.selectedDevice.name,
+                },
+                refreshing: false,
+                ...(directoryError !== undefined
+                  ? { error: directoryError }
+                  : state.error !== undefined && (state.error === previousDirectoryError || staleOfflineErrorCleared)
+                    ? { error: undefined }
+                    : {}),
+              }
+            })
+          })
+        } catch (error) {
+          if (!current()) return
+          if (isSessionAuthError(error)) {
+            await get().requireReauth(friendlyError(error))
+            return
+          }
+          const message = friendlyError(error)
+          lastDirectoryError = message
+          set({ refreshing: false, error: message })
+        } finally {
+          connectionLog('devices', { directoryMs: Date.now() - started })
+          if (directoryLookup === refresh) directoryLookup = undefined
+          if (directoryRequest === refresh) {
+            directoryRequest = undefined
+            directoryFlight = undefined
+            if (sameAccount()) set({ startupHostName: undefined })
+          }
         }
-        const message = friendlyError(error)
-        lastDirectoryError = message
-        set({ refreshing: false, error: message })
-      } finally {
-        if (directoryRequest === refresh) directoryRequest = undefined
-        if (directoryLookup === refresh) directoryLookup = undefined
       }
+      const promise = run()
+      directoryFlight = { promise, current }
+      set({ refreshing: true, startupHostName: !get().selectedDevice && get().lastConnectedDeviceId ? '' : undefined })
+      return promise
     },
 
     async trustDevice(device) {
       const current = captureAccount()
       if (accountChanges > 0 || device.identityKey.length === 0) return false
+      invalidateDirectory()
       await exclusive(async () => { if (current()) await trustHost(device) })
       if (!current()) return false
       set(state => ({
@@ -609,6 +660,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
         const renamed = await authenticated.api.renameAccountDevice(deviceId, trimmed)
         // Ignore an old account's response after sign-out or server switching.
         if (!current()) return false
+        invalidateDirectory()
         const updateShortcut = (item: WorkspaceShortcut) => item.deviceId === deviceId
           ? { ...item, deviceName: renamed.name }
           : item
@@ -666,16 +718,16 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
         if (!sameAccount()) return true
         // Invalidate only a refresh that acquired a pre-removal snapshot.
         // Any refresh still waiting to acquire the shared queue will read after removal.
+        recentDirectory = undefined
         if (directoryRequest !== undefined && directoryRequest === directoryLookup) {
-          directoryRequest.abort()
-          directoryRequest = undefined
-          set({ refreshing: false })
+          invalidateDirectory()
         }
         effects.forgetMember(deviceId)
         // The server has confirmed removal; no local storage failure should
         // leave the revoked Host displayed as a current member.
         set(state => ({
           devices: state.devices.filter(device => device.deviceId !== deviceId),
+          startupPins: state.startupPins?.filter(device => device.deviceId !== deviceId),
           pendingAutoConnectDeviceId: state.pendingAutoConnectDeviceId === deviceId
             ? undefined : state.pendingAutoConnectDeviceId,
         }))
@@ -793,7 +845,7 @@ export function createAccountActions({ set, get }: StoreAccess, effects = new Ac
     ...actions,
     bootstrap: async () => {
       const generation = accountGeneration + 1
-      await change(() => actions.bootstrap(), true)
+      await change(() => actions.bootstrap(), 'startup')
       if (generation === accountGeneration && get().bootPhase === 'ready' && !get().reauthRequired && accountChanges === 0) {
         set({ pendingAutoConnectDeviceId: resolveAutoConnectDevice(get().devices, get().lastConnectedDeviceId)?.deviceId })
       }

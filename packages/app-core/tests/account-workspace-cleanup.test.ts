@@ -6,11 +6,9 @@ import type { RemoteDevice, RemoteSession, WorkspaceShortcut, WorkspaceView } fr
 const mocks = vi.hoisted(() => ({
   keys: new Map<string, string>(),
   authenticate: vi.fn(),
-  listDevices: vi.fn(),
+  deviceDirectory: vi.fn(),
   removeAccountDevice: vi.fn(),
   renameAccountDevice: vi.fn(),
-  deviceFor: vi.fn(),
-  getPresence: vi.fn(),
   signInWith: vi.fn(),
   beforeWrite: vi.fn(),
 }))
@@ -56,6 +54,7 @@ const host = (deviceId: string): RemoteDevice => ({
   deviceId, name: 'Test Host', platform: 'linux', identityKey: 'test-key', membershipId: `membership-${deviceId}`,
   online: false, trusted: true, fingerprint: 'test-fingerprint',
 })
+const directory = (items: RemoteDevice[], unavailableDeviceIds: string[] = []) => ({ items, unavailableDeviceIds })
 const shortcut = (deviceId: string): WorkspaceShortcut => ({
   deviceId, deviceName: 'Test Host', key: `workspace-${deviceId}`, workspaceId: `workspace-${deviceId}`,
   backend: 'harness', title: 'Test Workspace', path: '/test-workspace', addedAt: 1,
@@ -80,11 +79,9 @@ function prepare() {
   vi.resetAllMocks()
   mocks.keys.clear()
   mocks.authenticate.mockResolvedValue({ api: {
-    listDevices: mocks.listDevices, deviceFor: mocks.deviceFor, getPresence: mocks.getPresence,
+    deviceDirectory: mocks.deviceDirectory,
     removeAccountDevice: mocks.removeAccountDevice, renameAccountDevice: mocks.renameAccountDevice,
   } })
-  mocks.deviceFor.mockImplementation(async (id: string) => ({ ...host(id), role: 'host' }))
-  mocks.getPresence.mockResolvedValue({ online: false })
 }
 beforeEach(prepare)
 
@@ -115,15 +112,15 @@ it('reconciles remembered workspaces and last Host on reauthentication, includin
   ].map(({ name, account, remaining, last }) => ({ name, run: async () => {
     const ids = ['removed', 'retained']
     await seed('A', ids, 'removed')
-    mocks.listDevices.mockResolvedValue(ids.map(host))
+    mocks.deviceDirectory.mockResolvedValue(directory(ids.map(host)))
     const store = createStore()
     await store.get().bootstrap()
     await expectShortcuts(store, ids, 'removed')
-    mocks.listDevices.mockRejectedValueOnce(new RemoteApiError('DEVICE_REVOKED', 'revoked'))
+    mocks.deviceDirectory.mockRejectedValueOnce(new RemoteApiError('DEVICE_REVOKED', 'revoked'))
     await store.get().refreshDevices()
     expect(store.get().reauthRequired).toBe(true)
     mocks.signInWith.mockResolvedValue({ account, loginMethod: 'password' })
-    mocks.listDevices.mockResolvedValue(remaining.map(host))
+    mocks.deviceDirectory.mockResolvedValue(directory(remaining.map(host)))
     expect(await store.get().configureServer(url, account, 'test-password')).toBe(true)
     expect(store.get().account).toBe(account)
     expect(store.get().devices.map(device => device.deviceId)).toEqual(remaining)
@@ -143,9 +140,8 @@ it('prunes stale shortcuts without a remaining trust pin, but preserves membersh
     { name: 'directory unavailable', list: undefined, expected: ['retained'], last: 'retained' },
   ].map(({ name, list, expected, last }) => ({ name, run: async () => {
     await seed('A', ['retained'], 'retained', false)
-    mocks.deviceFor.mockRejectedValue(new Error('descriptor unavailable'))
-    if (list === undefined) mocks.listDevices.mockRejectedValue(new Error('directory unavailable'))
-    else mocks.listDevices.mockResolvedValue(list.map(host))
+    if (list === undefined) mocks.deviceDirectory.mockRejectedValue(new Error('directory unavailable'))
+    else mocks.deviceDirectory.mockResolvedValue(directory([], list))
     const store = createStore()
     await store.get().bootstrap()
     await expectShortcuts(store, expected, last)
@@ -165,9 +161,27 @@ const newSession: RemoteSession = {
   sessionId: 'new-session', running: false, blank: false, updatedAt: 1,
 }
 
+it('retries an automatic refresh after committed removal instead of reusing the pre-removal snapshot', async () => {
+  await seed('A', ['removed', 'retained'], 'removed')
+  mocks.deviceDirectory.mockResolvedValue(directory([host('removed'), host('retained')]))
+  const store = createStore()
+  await store.get().bootstrap()
+  const before = mocks.deviceDirectory.mock.calls.length
+  await store.get().refreshDevices('auto')
+  expect(mocks.deviceDirectory).toHaveBeenCalledTimes(before)
+  mocks.removeAccountDevice.mockImplementationOnce(async () => {
+    mocks.deviceDirectory.mockResolvedValue(directory([], ['retained']))
+  })
+  expect(await store.get().forgetDevice('removed')).toBe(true)
+  await store.get().refreshDevices('auto')
+  expect(mocks.deviceDirectory).toHaveBeenCalledTimes(before + 1)
+  expect(store.get().devices).toEqual([])
+  await expectShortcuts(store, ['retained'])
+})
+
 it('serializes refresh pruning, favorite changes and recent visits, including late visits to removed Hosts', async () => {
   await seed('A', ['removed', 'retained'], 'removed')
-  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
   const store = createStore()
   await store.get().bootstrap()
   store.set({ selectedDevice: host('retained'), workspaces: [newWorkspace] })
@@ -175,7 +189,7 @@ it('serializes refresh pruning, favorite changes and recent visits, including la
   mocks.beforeWrite.mockImplementation(async (key: string) => {
     if (key.includes('favorite-workspaces')) { entered.resolve(); await release.promise }
   })
-  mocks.listDevices.mockResolvedValue([host('retained')])
+  mocks.deviceDirectory.mockResolvedValue(directory([host('retained')]))
   const refreshing = store.get().refreshDevices()
   await entered.promise
   const favorite = store.get().toggleFavoriteWorkspace(newWorkspace)
@@ -197,17 +211,17 @@ it('serializes refresh pruning, favorite changes and recent visits, including la
 
 it('publishes a completed shortcut write even when a newer refresh fails', async () => {
   await seed('A', ['removed', 'retained'], 'removed', false)
-  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
   const store = createStore()
   await store.get().bootstrap()
   const entered = deferred(), release = deferred()
   mocks.beforeWrite.mockImplementation(async (key: string) => {
     if (key.includes('favorite-workspaces')) { entered.resolve(); await release.promise }
   })
-  mocks.listDevices.mockResolvedValueOnce([host('retained')]).mockRejectedValueOnce(new Error('directory unavailable'))
+  mocks.deviceDirectory.mockResolvedValueOnce(directory([host('retained')])).mockRejectedValueOnce(new Error('directory unavailable'))
   const refreshing = store.get().refreshDevices()
   await entered.promise
-  const newer = store.get().refreshDevices()
+  const newer = store.get().refreshDevices('force')
   release.resolve()
   await Promise.all([refreshing, newer])
   expect(store.get().favoriteWorkspaces.map(item => item.deviceId)).toEqual(['retained'])
@@ -220,10 +234,10 @@ it('publishes a completed shortcut write even when a newer refresh fails', async
 
 it('keeps successfully persisted fields in sync and retries failed shortcut pruning', async () => {
   await seed('A', ['removed', 'retained'], 'removed', false)
-  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
   const store = createStore()
   await store.get().bootstrap()
-  mocks.listDevices.mockResolvedValue([host('retained')])
+  mocks.deviceDirectory.mockResolvedValue(directory([host('retained')]))
   mocks.beforeWrite.mockImplementation(async (key: string) => {
     if (key.includes('favorite-workspaces')) throw new Error('storage unavailable')
   })
@@ -244,7 +258,7 @@ it('keeps successfully persisted fields in sync and retries failed shortcut prun
 
 it('invalidates queued shortcut mutations before switching to a different account', async () => {
   await seed('A', ['removed', 'retained'], 'removed', false)
-  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
   const store = createStore()
   await store.get().bootstrap()
   store.set({ selectedDevice: host('retained'), workspaces: [newWorkspace] })
@@ -252,7 +266,7 @@ it('invalidates queued shortcut mutations before switching to a different accoun
   mocks.beforeWrite.mockImplementation(async (key: string) => {
     if (key.includes('favorite-workspaces')) { entered.resolve(); await release.promise }
   })
-  mocks.listDevices.mockResolvedValueOnce([host('retained')]).mockResolvedValue([])
+  mocks.deviceDirectory.mockResolvedValueOnce(directory([host('retained')])).mockResolvedValue(directory([]))
   const refreshing = store.get().refreshDevices()
   await entered.promise
   const favorite = store.get().toggleFavoriteWorkspace(newWorkspace)
@@ -271,15 +285,15 @@ it('invalidates queued shortcut mutations before switching to a different accoun
 it('ignores an in-flight directory response after a successful explicit Host removal', async () => {
   const ids = ['removed', 'retained']
   await seed('A', ids, 'removed')
-  mocks.listDevices.mockResolvedValue(ids.map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(ids.map(host)))
   const store = createStore()
   await store.get().bootstrap()
   const entered = deferred(), release = deferred()
-  mocks.listDevices.mockImplementationOnce(async () => {
+  mocks.deviceDirectory.mockImplementationOnce(async () => {
     entered.resolve()
     await release.promise
-    return ids.map(host)
-  }).mockResolvedValue([host('retained')])
+    return directory(ids.map(host))
+  }).mockResolvedValue(directory([host('retained')]))
   const refreshing = store.get().refreshDevices()
   await entered.promise
   expect(await store.get().forgetDevice('removed')).toBe(true)
@@ -297,23 +311,23 @@ it('ignores an in-flight directory response after a successful explicit Host rem
   await store.runtime.rememberRecentWorkspace(newSession)
   await expectShortcuts(store, ['retained'])
 
-  // A later authoritative refresh still works, including a legitimately re-added Host.
-  mocks.listDevices.mockResolvedValue(ids.map(host))
-  await store.get().refreshDevices()
+  // An automatic refresh must not reuse the pre-removal snapshot; a legitimately re-added Host is still shown unpinned.
+  mocks.deviceDirectory.mockResolvedValue(directory(ids.map(host)))
+  await store.get().refreshDevices('auto')
   expect(store.get().devices.find(item => item.deviceId === 'removed')?.trusted).toBe(false)
 })
 
 it('keeps an in-flight directory response when explicit Host removal fails', async () => {
   const ids = ['removed', 'retained']
   await seed('A', ids, 'removed')
-  mocks.listDevices.mockResolvedValue(ids.map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(ids.map(host)))
   const store = createStore()
   await store.get().bootstrap()
   const entered = deferred(), release = deferred()
-  mocks.listDevices.mockImplementationOnce(async () => {
+  mocks.deviceDirectory.mockImplementationOnce(async () => {
     entered.resolve()
     await release.promise
-    return ids.map(host)
+    return directory(ids.map(host))
   })
   const refreshing = store.get().refreshDevices()
   await entered.promise
@@ -334,7 +348,7 @@ it('removes deleted workspace shortcuts from memory, reports save failures and r
   ].map(({ name, failures }) => ({ name, run: async () => {
     const ids = ['removed', 'retained']
     await seed('A', ids, 'removed')
-    mocks.listDevices.mockResolvedValue(ids.map(host))
+    mocks.deviceDirectory.mockResolvedValue(directory(ids.map(host)))
     const store = createStore()
     await store.get().bootstrap()
     const target = { ...newWorkspace, workspaceId: 'workspace-removed' }
@@ -396,7 +410,7 @@ async function prepareTwoShortcutFailures() {
   await seed('A', ['retained'], 'retained')
   await saveFavoriteWorkspaces([favoriteOnly, shortcut('retained')])
   await saveRecentWorkspaces([recentOnly, shortcut('retained')])
-  mocks.listDevices.mockResolvedValue([host('retained')])
+  mocks.deviceDirectory.mockResolvedValue(directory([host('retained')]))
   const store = createStore()
   await store.get().bootstrap()
   const workspaceDelete = setupWorkspaceDeletion(store, [recentTarget, favoriteTarget, newWorkspace])
@@ -463,7 +477,7 @@ it('does not carry deleted shortcuts into a different account when recovery is p
   const { store } = await prepareTwoShortcutFailures()
   mocks.beforeWrite.mockReset()
   mocks.signInWith.mockResolvedValue({ account: 'B', loginMethod: 'password' })
-  mocks.listDevices.mockResolvedValue([])
+  mocks.deviceDirectory.mockResolvedValue(directory([]))
   expect(await store.get().configureServer(url, 'B', 'test-password')).toBe(true)
   expect(store.get().account).toBe('B')
   await expectShortcuts(store, [])
@@ -479,14 +493,14 @@ it('keeps a post-removal queued refresh, even if local cleanup fails', async () 
   ].map(({ name, fail }) => ({ name, run: async () => {
     const ids = ['removed', 'retained']
     await seed('A', ids, 'removed')
-    mocks.listDevices.mockResolvedValue(ids.map(host))
+    mocks.deviceDirectory.mockResolvedValue(directory(ids.map(host)))
     const store = createStore()
     await store.get().bootstrap()
     const entered = deferred(), release = deferred()
     mocks.removeAccountDevice.mockImplementationOnce(async () => {
       entered.resolve()
       await release.promise
-      mocks.listDevices.mockResolvedValue([host('retained')])
+      mocks.deviceDirectory.mockResolvedValue(directory([host('retained')]))
     })
     if (fail) {
       let failed = false
@@ -499,12 +513,12 @@ it('keeps a post-removal queued refresh, even if local cleanup fails', async () 
     }
     const forgetting = store.get().forgetDevice('removed')
     await entered.promise
-    const listCalls = mocks.listDevices.mock.calls.length
+    const listCalls = mocks.deviceDirectory.mock.calls.length
     const queuedRefresh = store.get().refreshDevices()
     release.resolve()
     await Promise.all([forgetting, queuedRefresh])
     expect(mocks.removeAccountDevice).toHaveBeenCalledTimes(1)
-    expect(mocks.listDevices).toHaveBeenCalledTimes(listCalls + 1)
+    expect(mocks.deviceDirectory).toHaveBeenCalledTimes(listCalls + 1)
     expect(store.get().refreshing).toBe(false)
     expect(store.get().devices.map(item => item.deviceId)).toEqual(['retained'])
     await expectShortcuts(store, ['retained'])
@@ -551,14 +565,14 @@ it('repairs pending deleted shortcuts during an explicit Host removal', async ()
 
 it('publishes removal and keeps the new refresh even when local trust cleanup fails', async () => {
   await seed('A', ['removed', 'retained'], 'removed')
-  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
   const store = createStore()
   await store.get().bootstrap()
   const oldEntered = deferred(), oldRelease = deferred()
-  mocks.listDevices.mockImplementationOnce(async () => {
+  mocks.deviceDirectory.mockImplementationOnce(async () => {
     oldEntered.resolve()
     await oldRelease.promise
-    return ['removed', 'retained'].map(host)
+    return directory(['removed', 'retained'].map(host))
   })
   const oldRefresh = store.get().refreshDevices()
   await oldEntered.promise
@@ -566,11 +580,11 @@ it('publishes removal and keeps the new refresh even when local trust cleanup fa
   mocks.removeAccountDevice.mockImplementationOnce(async () => {
     removalEntered.resolve()
     await removalRelease.promise
-    mocks.listDevices.mockResolvedValue([host('retained')])
+    mocks.deviceDirectory.mockResolvedValue(directory([host('retained')]))
   })
   const forgetting = store.get().forgetDevice('removed')
   await removalEntered.promise
-  const newRefresh = store.get().refreshDevices()
+  const newRefresh = store.get().refreshDevices('force')
   const pinFailed = deferred(), refreshReleased = deferred()
   let pinFailure = true
   mocks.beforeWrite.mockImplementation(async (key: string) => {
@@ -602,7 +616,7 @@ it('publishes removal and keeps the new refresh even when local trust cleanup fa
 
 it('does not cancel a refresh queued behind a removal that has not entered the account queue yet', async () => {
   await seed('A', ['removed', 'retained'], 'removed')
-  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
   const store = createStore()
   await store.get().bootstrap()
   store.set({ selectedDevice: host('retained'), workspaces: [newWorkspace] })
@@ -616,15 +630,15 @@ it('does not cancel a refresh queued behind a removal that has not entered the a
   const favorite = store.get().toggleFavoriteWorkspace(newWorkspace)
   await entered.promise
   mocks.removeAccountDevice.mockImplementationOnce(async () => {
-    mocks.listDevices.mockResolvedValue([host('retained')])
+    mocks.deviceDirectory.mockResolvedValue(directory([host('retained')]))
   })
-  const listCalls = mocks.listDevices.mock.calls.length
+  const listCalls = mocks.deviceDirectory.mock.calls.length
   const forgetting = store.get().forgetDevice('removed')
   const queuedRefresh = store.get().refreshDevices()
   release.resolve()
   await Promise.all([favorite, forgetting, queuedRefresh])
   expect(mocks.removeAccountDevice).toHaveBeenCalledTimes(1)
-  expect(mocks.listDevices).toHaveBeenCalledTimes(listCalls + 1)
+  expect(mocks.deviceDirectory).toHaveBeenCalledTimes(listCalls + 1)
   expect(store.get().refreshing).toBe(false)
   expect(store.get().devices.map(item => item.deviceId)).toEqual(['retained'])
   expect(store.get().favoriteWorkspaces.map(item => item.workspaceId)).toEqual(['workspace-retained', newWorkspace.workspaceId])
@@ -655,7 +669,7 @@ it('records the actual failed rename shortcut retry and clears it after recovery
 it('completes the already committed Host removal before a queued non-changing account operation', async () => {
   await runScenarios(['providers','failed-login'].map(kind => ({ name: kind, run: async () => {
     await seed('A', ['removed', 'retained'], 'removed')
-    mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+    mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
     const store = createStore()
     await store.get().bootstrap()
     const entered = deferred(), release = deferred()
@@ -681,7 +695,7 @@ it('completes the already committed Host removal before a queued non-changing ac
 
 it('clears its own busy state without sending a stale removal if account change begins during authentication', async () => {
   await seed('A', ['removed', 'retained'], 'removed')
-  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
   const store = createStore()
   await store.get().bootstrap()
   const entered = deferred(), release = deferred()
@@ -704,11 +718,11 @@ it('clears its own busy state without sending a stale removal if account change 
 
 it('returns success for confirmed removal despite local storage failure, without replaying the remote mutation', async () => {
   await seed('A', ['removed', 'retained'], 'removed')
-  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
   const store = createStore()
   await store.get().bootstrap()
   mocks.removeAccountDevice.mockImplementationOnce(async () => {
-    mocks.listDevices.mockResolvedValue([host('retained')])
+    mocks.deviceDirectory.mockResolvedValue(directory([host('retained')]))
   })
   mocks.beforeWrite.mockImplementation(async (key: string) => {
     if (key.includes('favorite-workspaces')) throw new Error('local cleanup unavailable')
@@ -727,7 +741,7 @@ it('returns success for confirmed removal despite local storage failure, without
 
 it('finishes committed removal before a real account switch without leaking old shortcuts', async () => {
   await seed('A', ['removed', 'retained'], 'removed')
-  mocks.listDevices.mockResolvedValue(['removed', 'retained'].map(host))
+  mocks.deviceDirectory.mockResolvedValue(directory(['removed', 'retained'].map(host)))
   const store = createStore()
   await store.get().bootstrap()
   const entered = deferred(), release = deferred()
@@ -735,7 +749,7 @@ it('finishes committed removal before a real account switch without leaking old 
   const forgetting = store.get().forgetDevice('removed')
   await entered.promise
   mocks.signInWith.mockResolvedValue({ account: 'B', loginMethod: 'password' })
-  mocks.listDevices.mockResolvedValue([])
+  mocks.deviceDirectory.mockResolvedValue(directory([]))
   const signingIn = store.get().configureServer(url, 'B', 'test-password')
   release.resolve()
   expect(await forgetting).toBe(true)
@@ -750,7 +764,7 @@ it('finishes committed removal before a real account switch without leaking old 
 
 it('clears a stale rename busy state after a queued read-only account operation', async () => {
   await seed('A', ['retained'], 'retained')
-  mocks.listDevices.mockResolvedValue([host('retained')])
+  mocks.deviceDirectory.mockResolvedValue(directory([host('retained')]))
   const store = createStore()
   await store.get().bootstrap()
   const entered = deferred(), release = deferred()
